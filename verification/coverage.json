@@ -66,31 +66,50 @@
     },
     {
       "id": "PI-01",
-      "contract": "Validated compaction and preserved editor/history state",
+      "contract": "Validated compaction, preserved editor/history state and fresh streamed context accounting; never revive pre-compaction usage before measured prompt usage arrives.",
       "sources": [
         "integrations/pi/qwen-radiance-compaction.mjs",
         "scripts/patch-pi-precontinuation-compaction",
-        "scripts/patch-pi-project-history"
+        "scripts/patch-pi-project-history",
+        "scripts/patch-pi-internal-guard-retry"
       ],
       "tests": [
         "tests/test_patch_pi_precontinuation_compaction.py",
-        "tests/test_patch_pi_project_history.py"
+        "tests/test_patch_pi_project_history.py",
+        "tests/test_pi_context_usage.mjs",
+        "tests/test_pi_footer.mjs",
+        "tests/test_pi_streaming_usage.mjs",
+        "tests/test_radiance_compaction_sdk.mjs",
+        "tests/test_patch_pi_internal_guard_retry.py"
       ],
-      "native": "Live tool continuation and compaction integration"
+      "native": "Pinned Pi SDK synthetic stream/compaction and footer integration; fresh measured counts verified before message_end, invalid partials rejected, completion/reset/new-session boundaries checked. No backend inference required."
     },
     {
       "id": "OBS-01",
-      "contract": "Cache residency, shared probes, useful failure evidence and content-free cache-job/round diagnostics",
+      "contract": "Cache residency, shared probes and automatic actionable failure evidence; incident-time reboot/trace attribution separated from current health; local tunnel and remote backend checks; diagnostic entries excluded from model context; request-to-first-output phase timeline with explicit hashed identity bridges, boot/lifecycle validation, clipped interval union and incomplete-capture reporting",
       "sources": [
         "src/qwen_r9700_lab/radiance_cache_residency.py",
         "src/qwen_r9700_lab/radiance_error_report.py",
-        "src/qwen_r9700_lab/radiance_cache_telemetry.py"
+        "integrations/pi/qwen-radiance-errors.mjs",
+        "integrations/pi/qwen-transport-diagnostics.mjs",
+        "src/qwen_r9700_lab/radiance_cache_telemetry.py",
+        "src/qwen_r9700_lab/radiance_request_timeline.py",
+        "tools/analyze_cache_job_telemetry.py"
       ],
       "tests": [
         "tests/test_radiance_cache_residency.py",
         "tests/test_radiance_error_report.py",
         "tests/test_radiance_memory.py",
-        "tests/test_cache_job_telemetry.py"
+        "tests/test_radiance_errors.mjs",
+        "tests/test_radiance_errors_sdk.mjs",
+        "tests/test_transport_diagnostics.mjs",
+        "tests/test_transport_diagnostics_sdk.mjs",
+        "tests/test_cache_job_telemetry.py",
+        "tests/test_first_work_timeline.py",
+        "tests/test_request_timing_context.py",
+        "tests/test_radiance_request_timeline.py",
+        "tests/test_radiance_request_timeline_patch.py",
+        "tests/test_first_output_telemetry_analysis.py"
       ],
       "native": "Telemetry correlation under load"
     },
