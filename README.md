@@ -94,8 +94,9 @@ The first commit is the unchanged Radiance 1.0.16 source at
 `f295b9ef51ad413a68e4192371e0377741a354ce`. Later commits group Coherence's additions
 by feature. This is a standalone GitHub repository with that documented fork
 lineage. [Attribution and individual upstream fixes](ATTRIBUTION.md) retain the
-exact source links and pins; the inherited [Radiance README](docs/upstream/RADIANCE-README.md)
-and [Dockerfile](Dockerfile) document its base stack.
+exact source links and pins. The base stack is documented in the inherited
+[Radiance README](docs/upstream/RADIANCE-README.md) and the
+[archived Radiance Dockerfile](https://github.com/Terrydaktal/vllm-coherence/blob/3cbf9c17e8cef4736563c8ddab514b6874fd96ad/Dockerfile).
 
 ## What Terrydaktal adds in Coherence
 
@@ -144,6 +145,7 @@ can see what their chat is doing and resume work with compatible cached state.
 | Backend error details | Failed requests automatically collect bounded backend and connection evidence. `Ctrl+O` expands the recorded traceback, container state, host boot identity and disk-space evidence when available; `/backend-error` repeats the lookup. |
 | Backend control | `/backend status`, `/backend start` and `/backend stop` show shared backend state and timed startup/shutdown stages. Stop drains active requests and flushes cached tails. |
 | Sampling settings | `/sampling` shows configured temperature, top-p and top-k, and the settings observed on the latest request when available. |
+| Loaded tools | `/tools` lists registered tool names, descriptions and enabled status from the current Pi session, without a model request. |
 
 Unavailable telemetry is reported as unavailable rather than presented as zero
 cached tokens or an invented explanation for a wait.
@@ -155,7 +157,7 @@ cached tokens or an invented explanation for a wait.
 | Transactional compaction | Manual and automatic compaction preserve the original transcript unless the checkpoint passes section, completion-marker and finish-status checks. The prompt preserves the existing token prefix for cache reuse, and checkpoint output can use the remaining context capacity. `Esc` cancels; `Alt+C` explicitly accepts the exact partial summary already generated, without a replacement request. |
 | Interrupted answers | Received Qwen thinking and prose survive cancellation in the session and active history. Unfinished tool calls remain archival records and never execute. |
 | Compaction during generation | Fresh streamed usage interrupts a Qwen answer at 240,000 context tokens or earlier to preserve the configured reserve (237,408 with the default reserve). Received thinking and prose are saved before checkpoint generation; unfinished tool calls never execute. A committed checkpoint resumes the task without a new user message. Cancellation or failure leaves the partial answer saved. |
-| Working-state continuity | Checkpoints lead with the current objective, latest correction and unfinished action, preserve an incremental decision/constraint ledger, and carry bounded source excerpts, tool-outcome pointers and fresh Git state. An atomic recent tail keeps tool calls with results; `session_search` recovers older evidence. No extra model call or background GPU work. [Memory design and limits](docs/COMPACTION_MEMORY.md). |
+| Working-state continuity | Checkpoints lead with the current objective, latest correction and unfinished action, preserve an incremental decision/constraint ledger, and carry bounded source excerpts, tool-outcome pointers and fresh Git state. An atomic recent tail keeps tool calls with results; `pi_session_search` recovers older evidence. No extra model call or background GPU work. [Memory design and limits](docs/COMPACTION_MEMORY.md). |
 | Purge earlier thinking | `/purge-thinking` excludes current thinking from future prompts and compaction while retaining thinking generated afterward. Its cutoff is saved per chat branch; prose, tools and the original transcript are preserved. `/purge-thinking status` shows the policy. |
 | Select active context | `/context` selects messages, turns or ranges to exclude or restore, with an exact CPU-tokenized preview. Changes apply to ordinary requests and checkpoints; the original transcript remains intact. Tool calls and results stay paired. |
 | Visible compaction steps | An in-place progress display times prompt preparation, queueing, cache loading, prefill, checkpoint generation, validation, tail flush, commit and cleanup. Checkpoint generation shows tokens, three-second and post-first average t/s, round time and three-second acceptance. The completed compaction entry retains total elapsed time. Typed editor input survives compaction. |
@@ -166,10 +168,10 @@ cached tokens or an invented explanation for a wait.
 | Cleanup across compactions | A committed compaction supersedes the old generation, retires its snapshots and prevents stale requests from bringing it back. Cleanup failures are reported and retried. The superseded GPU bank is discarded without parking the obsolete generation in RAM. |
 | Inspectable cache storage | The live cache dashboard reads shared telemetry every 100 ms and shows each chat's residency, context coverage, disk size and checkpoint state. Disk inventory refreshes separately. Lifetime disk traffic includes recorded writes from deleted chats; synthetic test chats can be purged. |
 | Project-local history | Model-neutral transcripts live in the workspace's `.pi/sessions`; `--session last` resumes its latest chat. Transcript reuse across models is separate from model-specific KV-cache compatibility. |
-| Searchable original history | `session_search` retrieves bounded excerpts from original JSONL messages, including history removed by compaction. A lean CPU SQLite index keeps word positions and source offsets without another transcript-text copy. The current branch is the default; other project sessions and alternate branches require explicit scope. [Search and storage contract](docs/SESSION_SEARCH.md). |
-| Persistent plans and planning mode | `qwen_plan` maintains the objective, step status, relevant files and constraints as structured session state. Pi restores it after compaction without repeated plan-file reads. `/plan` toggles read-only investigation; `/plan execute` resumes implementation. [Commands and limits](docs/PLAN_MODE.md). |
+| Searchable original history | `pi_session_search` retrieves bounded excerpts from original JSONL messages, including history removed by compaction. A lean CPU SQLite index keeps word positions and source offsets without another transcript-text copy. The current branch is the default; other project sessions and alternate branches require explicit scope. [Search and storage contract](docs/SESSION_SEARCH.md). |
+| Persistent plans and planning mode | `manage_task_plan` maintains the objective, step status, relevant files and constraints as structured session state. Pi restores it after compaction without repeated plan-file reads. `/plan` toggles read-only investigation; `/plan execute` resumes implementation. [Commands and limits](docs/PLAN_MODE.md). |
 | Working-state restoration | Compaction restores bounded source evidence, fresh Git state, up to five relevant files and recorded task handles, prioritizing unfinished work. Loaded instructions stay in the system prompt; historical process handles remain unverified. [Restoration contract](docs/COMPACTION_MEMORY.md). |
-| Bounded tool output with retrieval | Large tool results get compact context views while their original available text remains in a SHA-256-verified archive. `qwen_rehydrate_tool_turn` retrieves line ranges or literal-match excerpts, preserving matches ahead of context under its limits. [Archive and retrieval contract](docs/TOOL_REHYDRATION.md). |
+| Bounded tool output with retrieval | Large tool results get compact context views while their original available text remains in a SHA-256-verified archive. `rehydrate_tool_result` retrieves line ranges or literal-match excerpts, preserving matches ahead of context under its limits. [Archive and retrieval contract](docs/TOOL_REHYDRATION.md). |
 | Reproducible local/remote setup | The launcher installs and checks the patched Pi runtime, loads the operating prompt and extensions, and automatically reserves a free SSH forwarding port. A custom search extension can supply a VM-specific tool. |
 | Reusable startup warmup | A warmup receipt binds the running container and release identity. Valid receipts avoid repeating warmup when resuming another chat; missing or changed identities require verification. |
 
@@ -821,19 +823,22 @@ configs/profiles/              Finite-precision numerical contracts
 tests/                         Synthetic regressions and negative controls
 reports/                       Public numerical report and aggregate evidence
 docs/                          Setup, architecture, verification and performance records
-benchmarks/                    Current Coherence results and retained upstream harness/fixtures
-Dockerfile, patch_*, radiance_* Original base/build and focused upstream-facing changes
+benchmarks/                    Published Coherence results and verification fixtures
+verification/                  Behavior and evidence coverage inventory
+radiance_drafthead.py          Drafter head source used in the combined candidate build
+radiance_verifyhead.py         Target head source used in CPU verification
+radiance_mxfp4*                 MXFP4 control source for kernel builds and experiments
 ```
 
-The `qwen_r9700_lab` namespace and wire-format names remain for evidence/snapshot
-compatibility. Root Radiance Dockerfiles support upstream reproduction;
-**`tools/coherence` launches the assembled Coherence profile**. Research drivers
-require explicit inputs and do not run automatically during serving.
+The `qwen_r9700_lab` namespace and wire-format names preserve evidence and snapshot
+compatibility. **`tools/coherence` launches the assembled Coherence profile** using
+the pinned image and versioned release manifest. Research drivers run separately
+from serving and require explicit inputs.
 
-Inherited Radiance run artifacts remain in the
-[original base commit](https://github.com/Terrydaktal/vllm-coherence/tree/4e604dcccb311ca709858a4bd57a11fc636e7f43/benchmarks/results).
-The working tree keeps Coherence's measurements. Root Compose files and
-`.env.example` are labelled upstream reproduction examples, not Coherence launchers.
+The inherited Docker builds, Compose examples and TP2 benchmarks are available
+in the [archived Radiance source tree at `3cbf9c1`](https://github.com/Terrydaktal/vllm-coherence/tree/3cbf9c17e8cef4736563c8ddab514b6874fd96ad).
+The [benchmark index](benchmarks/README.md) links to earlier run evidence and
+the current suite.
 
 ## Contributing
 
