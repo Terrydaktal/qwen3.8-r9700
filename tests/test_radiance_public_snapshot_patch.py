@@ -445,13 +445,14 @@ def test_chat_storage_abi_authenticates_every_runtime_module_and_launcher():
         ) / name
         assert hashlib.sha256(source.read_bytes()).hexdigest() == expected
     launcher = base / "launch_public_clean_snapshot_server.sh"
-    frontend = (REPO_ROOT / "scripts/pi-remote-qwen-radiance").read_text()
+    frontend = (REPO_ROOT / "scripts/pi-radiance-launch-helper").read_text()
     assert f"readonly abi_id={abi}" in launcher.read_text()
     assert f"readonly SNAPSHOT_ABI={abi}" in frontend
     data_abi = manifest["storage"]["data_abi"]
     assert f"readonly data_abi={data_abi}" in launcher.read_text()
     assert f"readonly SNAPSHOT_DATA_ABI={data_abi}" in frontend
-    assert 'QWEN_RADIANCE_CACHE_ABI="$SNAPSHOT_DATA_ABI"' in frontend
+    assert '--arg cache_abi "$SNAPSHOT_DATA_ABI"' in frontend
+    assert 'QWEN_RADIANCE_CACHE_ABI: $cache_abi' in frontend
     assert 'for candidate in "$runtime_abi"' in frontend
     assert "qwen-radiance-public-clean-${candidate:0:16}" in frontend
     assert '"max_tokens":96' in frontend

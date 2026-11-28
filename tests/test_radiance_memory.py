@@ -513,7 +513,7 @@ def test_stale_map_is_refreshed_and_old_request_instance_is_ignored(tmp_path):
 )
 def test_launcher_accepts_only_explicit_telemetry_compatible_runtime(tmp_path, runtime, valid):
     root = Path(__file__).resolve().parents[1]
-    launcher = (root / "scripts/pi-remote-qwen-radiance").read_text()
+    launcher = (root / "scripts/pi-radiance-launch-helper").read_text()
     remote = launcher.split("<<'REMOTE_BACKEND'\n", 1)[1].split("\nREMOTE_BACKEND\n", 1)[0]
     function = remote[
         remote.index("validate_backend() {") : remote.index("\nif podman container exists")
@@ -554,7 +554,8 @@ def test_launcher_accepts_only_explicit_telemetry_compatible_runtime(tmp_path, r
             "model": "test-model",
             "abi": "test-data-abi",
             "runtime_abi": current,
-            "compatible_runtime_abi": f"{previous} {pre_report}",
+            "compatible_runtime_abi": f"{previous},{pre_report}",
+            "context_window": "253792",
             "port": "8080",
             "inspect_file": str(path),
         }.items()

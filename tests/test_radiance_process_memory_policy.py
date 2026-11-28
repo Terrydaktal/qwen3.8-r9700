@@ -109,6 +109,7 @@ def test_binding_refresh_preserves_only_reviewed_compatible_predecessors(
     """Exercise the actual generator on an isolated copy, without GPU imports."""
     base = BOOTSTRAP.parent
     manifest = json.loads((base / "snapshot-abi-chat-cache-v1.json").read_text())
+    extended = "extended_context" in manifest["runtime"]
     sources = {
         *(
             Path("experiments/radiance-public") / name
@@ -134,7 +135,7 @@ def test_binding_refresh_preserves_only_reviewed_compatible_predecessors(
                 "optimized_pi_release.py",
             )
         ),
-        Path("scripts/pi-remote-qwen-radiance"),
+        Path("scripts/pi-radiance-launch-helper"),
     }
     for relative in sources:
         target = tmp_path / relative
@@ -162,7 +163,7 @@ def test_binding_refresh_preserves_only_reviewed_compatible_predecessors(
         timeout=10,
         check=False,
     )
-    if change == "invalid-predecessor":
+    if change == "invalid-predecessor" and not extended:
         assert completed.returncode != 0
         assert "invalid reviewed predecessor runtime ABI" in completed.stderr
         return
@@ -171,14 +172,17 @@ def test_binding_refresh_preserves_only_reviewed_compatible_predecessors(
     result = json.loads(result_path.read_text())
     reviewed = manifest["runtime"]["memory_report"]["compatible_runtime_abis"]
     compatible = result["runtime"]["memory_report"]["compatible_runtime_abis"]
-    if change == "unchanged":
+    if change != "changed-data":
         assert result["storage"]["data_abi"] == manifest["storage"]["data_abi"]
-        assert compatible == reviewed
-        assert inherited_predecessor in compatible
+        if not extended:
+            assert compatible == reviewed
+            assert inherited_predecessor in compatible
     else:
         assert result["storage"]["data_abi"] != manifest["storage"]["data_abi"]
         assert inherited_predecessor not in compatible
         assert set(compatible) <= set(reviewed) - {inherited_predecessor}
+    if extended:
+        assert compatible == []
     for name in (
         "radiance_memory.py",
         "radiance_cache_telemetry.py",

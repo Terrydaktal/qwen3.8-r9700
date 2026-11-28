@@ -497,8 +497,8 @@ text = re.sub(
     text,
 )
 launcher.write_text(text)
-frontend = ROOT / "scripts/pi-remote-qwen-radiance"
-text = frontend.read_text()
+launch_helper = ROOT / "scripts/pi-radiance-launch-helper"
+text = launch_helper.read_text()
 for key, value in {
     "SNAPSHOT_ABI": abi,
     "SNAPSHOT_DATA_ABI": data_abi,
@@ -512,5 +512,5 @@ text = re.sub(
     "readonly REMOTE_ROOT=/home/lewis/projects/r9700-radiance-1.0.16-20260913",
     text,
 )
-frontend.write_text(text)
+launch_helper.write_text(text)
 print(abi)
