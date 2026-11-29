@@ -4,7 +4,7 @@ set -euo pipefail
 
 readonly launcher_root=/home/lewis/projects/r9700-radiance-1.0.16-20260913
 readonly cache_root=/home/lewis/.cache/qwen-radiance-public-clean-snapshot-v1
-readonly abi_id=6ef0b2bcd28118a889499acc87a261665132ba9185ce75db24374f880ea391f5
+readonly abi_id=8403537919872ff53e5d606f0cf1e12097065ea6b817187ee5715362d9b4a412
 readonly data_abi=c950b8bd7955820b387d91f7d66d10749ce53dec3af78c5dc4c4b8fe751fda1d
 readonly snapshot_root="${cache_root}/snapshots/${abi_id}"
 readonly expected_patch_sha256=d3f67e813275bf8331e2d586e74c6e466307d39f0953396431c8c00c501259dd

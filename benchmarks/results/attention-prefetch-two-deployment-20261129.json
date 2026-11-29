@@ -1,0 +1,49 @@
+{
+  "schema": "urn:coherence:fp8-attention-prefetch-deployment:v1",
+  "status": "PASS_FOR_DECLARED_SCOPE",
+  "scope": "Two-fragment FP8 key prefetch in the FULL decode attention graph",
+  "observed_at": 1795958406.199287,
+  "health_status": 200,
+  "smoke_status": "PASS",
+  "smoke": [
+    {
+      "status": 200,
+      "generated_tokens": 24
+    }
+  ],
+  "worker": "speed_candidate_worker.SpeedCandidateWorker",
+  "runtime_abi": "8403537919872ff53e5d606f0cf1e12097065ea6b817187ee5715362d9b4a412",
+  "previous_runtime_abi": "6ef0b2bcd28118a889499acc87a261665132ba9185ce75db24374f880ea391f5",
+  "data_abi": "c950b8bd7955820b387d91f7d66d10749ce53dec3af78c5dc4c4b8fe751fda1d",
+  "max_model_len": 327952,
+  "qualification_manifest_sha256": "a5e184baafc49d9ebe0cc6cb80f6dc5c4a22030fe23b0cd32cddcdb85eadd102",
+  "installed_source_hashes": {
+    "speed_candidate_worker.py": "5558b139f33bdbae1539f06272be39fd8dee2abf80a3d76fbf1fbb21fcfda3fc",
+    "qwen_radiance_fair_scheduler.py": "3e51431c60ad71ff871391fcf0689e9cd067a5f52b3c6f171892164ad71e1064",
+    "qwen_radiance_response_end.py": "8b344d6ca09004f7e5ee0caa34fc7d91458c1c86be35e56643423b83e781320e",
+    "qwen_radiance_response_offload.py": "78e72e64c24f9445e04233b3a2c77ce4f0bfa98fe7cef298ec614cd4c1bd8c71",
+    "qwen_radiance_chat_tier.py": "b5374b9e3f5ce1b7e272607946561d37f177fd8d4d4d53b2523fd032815231a0",
+    "packed3_pf2.so": "66579eb1170f15072e8a76895d9f2cf5109c1638f4f8da2373c2b3bc67ad834e"
+  },
+  "qualification": {
+    "operator_exact_rows": 960,
+    "whole_model_report_sha256": "3adbc0a1afc3a2e9a10f6a83bd8499932b3ff64bfb4403a0fc119eb599ea1b60",
+    "stop_replay_cases": 6,
+    "contexts": [
+      {
+        "prefix_tokens": 60000,
+        "m8_exact_positions": 320,
+        "m1_exact_positions": 320,
+        "median_paired_decode_change_pct": -0.05161242630817853,
+        "paired_identical_outputs": 3
+      },
+      {
+        "prefix_tokens": 200000,
+        "m8_exact_positions": 64,
+        "median_paired_decode_change_pct": 0.8083097403148054,
+        "paired_identical_outputs": 3
+      }
+    ]
+  },
+  "previous_deployment": "benchmarks/results/parallel-cache-loader-deployment-20261012.json"
+}

@@ -135,6 +135,11 @@ FIFTEENTH_SWEEP = {
     "probpass_v64_pf2": (BASE_OPT & ~3072) | 1024,
     "probpass_v128_pf2": (BASE_OPT & ~3072) | 1024,
 }
+PRODUCTION_FP8_PREFETCH_SWEEP = 17
+PREFETCH_ONLY = {
+    "control": BASE_OPT,
+    "packed3_pf2": (BASE_OPT & ~3072) | 1024,
+}
 
 
 def separate_probability_pass(source, value_width):
@@ -995,9 +1000,36 @@ def digest(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
-def build(args):
-    args.build.mkdir(parents=True, mode=0o700, exist_ok=False)
+def reference_files(args):
+    if args.sweep != PRODUCTION_FP8_PREFETCH_SWEEP:
+        return args.source / "shared.hip", args.source / "candidate.so"
+
+    from attention_runtime_splits import PARENT_BINARY, PARENT_SOURCE
+
+    from qwen_r9700_lab.diagnostic_contract import authenticate
+
+    receipt = json.loads((args.source / "build.json").read_bytes())
+    authenticate(receipt)
     source = args.source / "shared.hip"
+    binary = args.source / "candidate.so"
+    if (
+        receipt.get("kernel_abi") != "coherence-attention-precision-v1"
+        or receipt["files"]["shared.hip"] != PARENT_SOURCE
+        or receipt["files"]["candidate.so"] != PARENT_BINARY
+        or digest(source) != PARENT_SOURCE
+        or digest(binary) != PARENT_BINARY
+        or any(
+            digest(args.source / name) != receipt["files"][name]
+            for name in ("r4d.h", "r4d_common.h", "r4d_dt16.h")
+        )
+    ):
+        raise ValueError("unexpected live shared attention reference")
+    return source, binary
+
+
+def build(args):
+    source, reference_binary = reference_files(args)
+    args.build.mkdir(parents=True, mode=0o700, exist_ok=False)
     original = source.read_text()
     anchor = "(3430971 & ~32 & ~8)"
     if original.count(anchor) != 1:
@@ -1006,10 +1038,13 @@ def build(args):
         "schema": "coherence-attention-memory-tuning-v1",
         "status": "BUILT_UNTESTED",
         "generator_sha256": digest(__file__),
-        "parent_binary_sha256": digest(args.source / "candidate.so"),
+        "parent_binary_sha256": digest(reference_binary),
         "parent_source_sha256": digest(source),
         "variants": {},
     }
+    prefetch_only = args.sweep == PRODUCTION_FP8_PREFETCH_SWEEP
+    if prefetch_only:
+        report["scope"] = "fp8-kv-prefetch-only"
     for header in args.source.glob("*.h"):
         shutil.copyfile(header, args.build / header.name)
     variants = {
@@ -1028,18 +1063,28 @@ def build(args):
         13: THIRTEENTH_SWEEP,
         14: FOURTEENTH_SWEEP,
         15: FIFTEENTH_SWEEP,
+        PRODUCTION_FP8_PREFETCH_SWEEP: PREFETCH_ONLY,
     }[args.sweep]
     for name, options in variants.items():
         # Reject accidental changes to numerical feature bits in this sweep.
         if (options ^ BASE_OPT) & ~(3072 | 16 | 1048576 | 4096):
             raise ValueError("non-memory option in sweep")
         path = args.build / (name + ".hip")
-        candidate = original.replace(anchor, str(options))
+        if prefetch_only:
+            # Keep the legacy artifact name expected by the serving loader.
+            # The BF16 KV instantiation retains the original template options.
+            candidate = (
+                original
+                if name == "control"
+                else original.replace(anchor, f"(KVP ? {anchor} : {options})")
+            )
+        else:
+            candidate = original.replace(anchor, str(options))
         if name.startswith("reload_q_"):
             candidate = reload_query_fragments(candidate)
         if name.startswith("load"):
             candidate = coarsen_value_loads(candidate, int(name.split("_")[0][4:]))
-        if name.startswith("packed3_"):
+        if name.startswith("packed3_") and not prefetch_only:
             candidate = pack_query_columns(
                 candidate, prefetch="prefetch" in name, reload_query="reload_q" in name
             )
@@ -1121,10 +1166,13 @@ def probe(args):
     torch.manual_seed(20260925)
     args.output.mkdir(parents=True, mode=0o700, exist_ok=False)
     metadata = json.loads((args.build / "build.json").read_text())
-    if metadata["parent_binary_sha256"] != digest(args.source / "candidate.so"):
+    reference_source, reference_binary = reference_files(args)
+    if metadata["parent_source_sha256"] != digest(reference_source) or metadata[
+        "parent_binary_sha256"
+    ] != digest(reference_binary):
         raise ValueError("qualified attention reference changed")
     libraries, functions = {}, {}
-    paths = {"release": args.source / "candidate.so"}
+    paths = {"release": reference_binary}
     for name, entry in metadata["variants"].items():
         path = args.build / (name + ".so")
         if digest(path) != entry["binary_sha256"]:
@@ -1351,6 +1399,12 @@ if __name__ == "__main__":
     parser.add_argument("--build", type=Path, required=True)
     parser.add_argument("--output", type=Path)
     parser.add_argument("--samples", type=int, default=40)
-    parser.add_argument("--sweep", type=int, choices=tuple(range(1, 16)), default=1)
+    parser.add_argument(
+        "--sweep",
+        type=int,
+        choices=(*range(1, 16), PRODUCTION_FP8_PREFETCH_SWEEP),
+        default=1,
+        help="sweep 17 changes only FP8 KV prefetch on the pinned serving source",
+    )
     args = parser.parse_args()
     (build if args.action == "build" else probe)(args)

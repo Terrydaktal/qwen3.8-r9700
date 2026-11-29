@@ -18,6 +18,16 @@ ENVIRONMENT = {
     "QWEN_SPEED_DRAFT_ATTN_SOURCE": "/work/draft-attention-v4-mode1/unit_w4_s1_occ2.py",
     "QWEN_SPEED_DRAFT_ATTN_GENERATOR": "/work/probe_draft_attention_tuning_v4.py",
 }
+TARGET_ATTENTION_DIR = "target-attention-fp8-pf2"
+TARGET_ATTENTION = {
+    "recipe": "fp8-prefetch-two",
+    "build": f"/work/{TARGET_ATTENTION_DIR}",
+}
+# The existing worker uses these compatibility filenames for this capture hook.
+TARGET_ATTENTION_FILES = {
+    f"{TARGET_ATTENTION_DIR}/{name}"
+    for name in ("build.json", "packed3_pf2.hip", "packed3_pf2.so", "probe-001/result.json")
+}
 
 
 def digest(path):
@@ -53,6 +63,15 @@ def install(patches, package, args, *, root=Path("/work"), environ=None):
         raise ValueError("unsupported qualified speed configuration")
     if digest(patches / "optimized-release.json") != manifest["parent_manifest_sha256"]:
         raise ValueError("qualified speed parent release changed")
+    environment = dict(ENVIRONMENT)
+    target_attention = manifest.get("target_attention")
+    if "target_attention" in manifest:
+        if (
+            target_attention != TARGET_ATTENTION
+            or not TARGET_ATTENTION_FILES.issubset(manifest["files"])
+        ):
+            raise ValueError("incomplete or unsupported qualified target attention")
+        environment["QWEN_SPEED_TARGET_ATTN_BUILD"] = target_attention["build"]
     for name, expected in manifest["files"].items():
         verify_file(root, name, expected)
     evidence = json.loads(
@@ -91,14 +110,17 @@ def install(patches, package, args, *, root=Path("/work"), environ=None):
                 "launcher does not select the qualified speed worker and graphs"
             )
     if any(
-        key.startswith("QWEN_SPEED_") and ENVIRONMENT.get(key) != value
+        key.startswith("QWEN_SPEED_") and environment.get(key) != value
         for key, value in environ.items()
     ):
         raise ValueError("unqualified speed experiment is enabled")
     shutil.copyfile(worker, package / worker.name)
-    environ.update(ENVIRONMENT)
-    return {
+    environ.update(environment)
+    receipt = {
         "worker": WORKER,
         "compilation_config": CAPTURE,
         "manifest_sha256": digest(patches / "qualified-speed-release.json"),
     }
+    if target_attention is not None:
+        receipt["target_attention"] = target_attention
+    return receipt

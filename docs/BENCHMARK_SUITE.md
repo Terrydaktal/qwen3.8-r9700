@@ -293,3 +293,34 @@ from that overlay alongside the `retained_confirmation_worker.py` and
 The bootstrap puts the amended overlay and its indexed GDN kernel on the
 worker's Python path. Each arm records the same authenticated manifest and the full-BF16
 diagnostic head. Keep the 320 fixture and per-position evidence private.
+
+### Serving FP8 attention with two-fragment prefetch
+
+The November 29 serving update uses sweep 17 of
+`probe_attention_memory_tuning.py` against the pinned shared attention build.
+It changes the depth of FP8 KV prefetch from four fragments to two in the FULL
+target graph. The BF16 KV path keeps its original launch options, and the
+snapshot data ABI stays compatible with existing disk caches.
+
+Build and probe on the R9700 in the same ROCm environment as the qualified
+shared attention build. Set `parent` to that build and `build` to a fresh
+`target-attention-fp8-pf2` directory in the isolated release payload.
+
+```bash
+python experiments/radiance-public/probe_attention_memory_tuning.py build \
+  --sweep 17 --source "$parent" --build "$build"
+python experiments/radiance-public/probe_attention_memory_tuning.py probe \
+  --sweep 17 --source "$parent" --build "$build" --output "$build/probe-001"
+```
+
+The serving manifest binds the build receipt, generated source, compiled
+binary and probe results. The probe checks contexts of 1,024, 60,000 and
+200,000 tokens, for 960 exact operator rows in the deployed qualification.
+Install `attention_prefetch_qualification.py` and `target_replay.py` on the
+worker's import path in an isolated container. Use the `run` and `compare`
+subcommands of `benchmark_attention_prefetch.py` for the whole-model checks.
+The deployment receipt records 320 exact M1 positions and 320 exact M8
+positions at 60K, 64 exact M8 positions at 200K, and six passing stop/replay
+cases. Paired decode throughput was flat at 60K and 0.81% higher at 200K. See the
+[deployment receipt](../benchmarks/results/attention-prefetch-two-deployment-20261129.json)
+for the exact scope and serving identities.

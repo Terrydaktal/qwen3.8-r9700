@@ -73,8 +73,8 @@
     },
     "release_files": {
       "bootstrap_radiance_release.py": "e778eec05a516d46547973a1bddc22583f555bb32f45fea9a4d1d37750607ff5",
-      "qualified_speed_release.py": "bf953d14af2f280a490326e59f2bac41015323d57692627e0deae80ff98674b2",
-      "qualified-speed-release.json": "558ea34b3f83b388fa0b37de4788e772b5f00663b4e87747bc26f4bc89949b76",
+      "qualified_speed_release.py": "0b721dbf4ce15d317de7b9e58f8ffdcb2bcae965ba4639bdd46665fcfd2e91b9",
+      "qualified-speed-release.json": "a5e184baafc49d9ebe0cc6cb80f6dc5c4a22030fe23b0cd32cddcdb85eadd102",
       "speed_candidate_worker.py": "5558b139f33bdbae1539f06272be39fd8dee2abf80a3d76fbf1fbb21fcfda3fc",
       "runtime-radiance-1.0.16.json": "a675da0db7c2c64a58762e90874eeab6a9319db8d34effa813f0e316d2203675",
       "radiance_request_guard.py": "f6cae439345513c517d4b2c4967321a7f8710136883d2d8b931e8e3b05242ee6",
@@ -164,7 +164,11 @@
         "gemm-tuning-v9/local_split/radiance_mxfp4_fp8.hip": "b58a1e264e6c01d6309cf6b91af9eb7eefa089e8a59d22ba7eef371ab15237d2",
         "draft-attention-v4-mode1/result.json": "bd4388a4dbb510ffa38157fab412fc599346da69feea0c10cc0e4098b3ec9843",
         "draft-attention-v4-mode1/unit_w4_s1_occ2.py": "01cf56d3bda4e60a24d2b224847a5e2531dfcd88327b1c3137b2247651f4c5d9",
-        "probe_draft_attention_tuning_v4.py": "6680b6394d394605a1f1c55b1a66cc4fe50f6ee29ae06abb00ffc573cdd4d328"
+        "probe_draft_attention_tuning_v4.py": "6680b6394d394605a1f1c55b1a66cc4fe50f6ee29ae06abb00ffc573cdd4d328",
+        "target-attention-fp8-pf2/build.json": "13954c22fb3a55bbd6be1e244053b8cd78a3f31e1bb6ab35ac7830e83747255b",
+        "target-attention-fp8-pf2/packed3_pf2.hip": "4f9061f18274575395216871acab9a8a1c3dab9fc9fc78e47252b8b7603ad683",
+        "target-attention-fp8-pf2/packed3_pf2.so": "66579eb1170f15072e8a76895d9f2cf5109c1638f4f8da2373c2b3bc67ad834e",
+        "target-attention-fp8-pf2/probe-001/result.json": "82159ba0a266fb90c752708fcbe2b747ebdbabfdd2d0849addb4ec431a46cd07"
       },
       "environment": {
         "QWEN_SPEED_FULL_GRAPH_CAPTURE": "1",
@@ -172,6 +176,10 @@
         "QWEN_SPEED_DRAFT_ATTN_AB": "1",
         "QWEN_SPEED_DRAFT_ATTN_SOURCE": "/work/draft-attention-v4-mode1/unit_w4_s1_occ2.py",
         "QWEN_SPEED_DRAFT_ATTN_GENERATOR": "/work/probe_draft_attention_tuning_v4.py"
+      },
+      "target_attention": {
+        "recipe": "fp8-prefetch-two",
+        "build": "/work/target-attention-fp8-pf2"
       }
     },
     "optimized_d7": {

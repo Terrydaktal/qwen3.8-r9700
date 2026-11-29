@@ -80,6 +80,7 @@ def deployment(tmp_path):
     manifest = copy.deepcopy(
         json.loads((BASE / "qualified-speed-release.json").read_text())
     )
+    manifest.pop("target_attention", None)
     manifest["parent_manifest_sha256"] = release.digest(
         patches / "optimized-release.json"
     )
@@ -122,6 +123,59 @@ def test_installed_worker_and_all_three_speed_paths(deployment):
     assert env["QWEN_SPEED_FULL_GRAPH_CAPTURE"] == "1"
     assert env["QWEN_SPEED_TARGET_GEMM_BUILD"] == "/work/gemm-tuning-v9"
     assert env["QWEN_SPEED_DRAFT_ATTN_SOURCE"].endswith("unit_w4_s1_occ2.py")
+    assert "QWEN_SPEED_TARGET_ATTN_BUILD" not in env
+
+
+@pytest.fixture
+def target_attention_deployment(deployment):
+    patches, payload, _, _ = deployment
+    path = patches / "qualified-speed-release.json"
+    manifest = json.loads(path.read_text())
+    manifest["target_attention"] = {
+        "recipe": "fp8-prefetch-two",
+        "build": "/work/target-attention-fp8-pf2",
+    }
+    for name in ("build.json", "packed3_pf2.hip", "packed3_pf2.so", "probe-001/result.json"):
+        relative = f"target-attention-fp8-pf2/{name}"
+        artifact = payload / relative
+        artifact.parent.mkdir(parents=True, exist_ok=True)
+        artifact.write_text(name)
+        manifest["files"][relative] = release.digest(artifact)
+    path.write_text(json.dumps(manifest))
+    return deployment
+
+
+def test_target_attention_binding_uses_existing_worker(target_attention_deployment):
+    patches, payload, package, args = target_attention_deployment
+    env = {}
+    receipt = release.install(patches, package, args, root=payload, environ=env)
+    assert receipt["target_attention"] == {
+        "recipe": "fp8-prefetch-two",
+        "build": "/work/target-attention-fp8-pf2",
+    }
+    assert env["QWEN_SPEED_TARGET_ATTN_BUILD"] == "/work/target-attention-fp8-pf2"
+    assert (package / "speed_candidate_worker.py").read_bytes() == (
+        patches / "speed_candidate_worker.py"
+    ).read_bytes()
+
+
+@pytest.mark.parametrize("fault", ["unlisted", "tampered", "wrong-build"])
+def test_target_attention_requires_pinned_assets(target_attention_deployment, fault):
+    patches, payload, package, args = target_attention_deployment
+    path = patches / "qualified-speed-release.json"
+    manifest = json.loads(path.read_text())
+    binary = "target-attention-fp8-pf2/packed3_pf2.so"
+    if fault == "unlisted":
+        del manifest["files"][binary]
+    elif fault == "tampered":
+        (payload / binary).write_bytes(b"changed kernel")
+    else:
+        manifest["target_attention"]["build"] = "/work/another-build"
+    path.write_text(json.dumps(manifest))
+    env = {}
+    with pytest.raises(ValueError):
+        release.install(patches, package, args, root=payload, environ=env)
+    assert not env and not list(package.iterdir())
 
 
 @pytest.mark.parametrize(
@@ -133,6 +187,7 @@ def test_installed_worker_and_all_three_speed_paths(deployment):
         "old-launcher",
         "incomplete-qualification",
         "experiment",
+        "unbound-target-attention",
     ],
 )
 def test_bad_deployment_is_rejected_before_installing_or_setting_environment(
@@ -150,6 +205,8 @@ def test_bad_deployment_is_rejected_before_installing_or_setting_environment(
         args[1] = "optimized_d7_worker.OptimizedWorker"
     elif fault == "experiment":
         env["QWEN_SPEED_SAMPLER_GRAPH"] = "1"
+    elif fault == "unbound-target-attention":
+        env["QWEN_SPEED_TARGET_ATTN_BUILD"] = "/work/target-attention-fp8-pf2"
     else:
         p = payload / "lifecycle-qualification.json"
         evidence = json.loads(p.read_text())
