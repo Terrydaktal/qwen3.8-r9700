@@ -27,6 +27,16 @@ except ModuleNotFoundError as error:
 
 
 _request = contextvars.ContextVar("qwen_request_timeline", default=None)
+_READY_HEADER = b"x-qwen-verify-readiness"
+
+
+async def _models_readiness(scope):
+    from fastapi import Request
+    from vllm.entrypoints.serve.instrumentator.health import health
+
+    return (await health(Request(scope))).status_code
+
+
 _api_recorder_pid = None
 _worker_recorder_pid = None
 
@@ -365,6 +375,42 @@ class RequestTimelineMiddleware:
 
     async def __call__(self, scope, receive, send):
         entered = time.monotonic_ns()
+        if (
+            scope.get("type") == "http"
+            and scope.get("method") == "GET"
+            and scope.get("path") == "/v1/models"
+            and (_READY_HEADER, b"1") in scope.get("headers", ())
+        ):
+            # Preserve the model route's authentication and response. Only a
+            # successful model response can attest that the engine is healthy.
+            rejected = False
+
+            async def send_ready_models(message):
+                nonlocal rejected
+                if (
+                    message["type"] == "http.response.start"
+                    and message["status"] == 200
+                ):
+                    status = await _models_readiness(scope)
+                    if status != 200:
+                        rejected = True
+                        await send(
+                            {
+                                "type": "http.response.start",
+                                "status": status,
+                                "headers": [],
+                            }
+                        )
+                        await send({"type": "http.response.body", "body": b""})
+                        return
+                    message = {
+                        **message,
+                        "headers": [*message.get("headers", ()), (_READY_HEADER, b"1")],
+                    }
+                if not rejected:
+                    await send(message)
+
+            return await self.app(scope, receive, send_ready_models)
         if (
             scope.get("type") != "http"
             or scope.get("method") != "POST"

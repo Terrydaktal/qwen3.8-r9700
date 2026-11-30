@@ -42,6 +42,60 @@ def scope(path="/v1/chat/completions"):
     return {"type": "http", "method": "POST", "path": path}
 
 
+@pytest.mark.parametrize(
+    "requested, models_status, health_status, expected_status, verified",
+    [
+        (False, 200, 503, 200, False),
+        (True, 401, 200, 401, False),
+        (True, 200, 200, 200, True),
+        (True, 200, 503, 503, False),
+    ],
+)
+def test_models_readiness_wraps_only_successful_opt_in_model_responses(
+    observer,
+    monkeypatch,
+    requested,
+    models_status,
+    health_status,
+    expected_status,
+    verified,
+):
+    module, _events, _configs = observer
+    header = (b"x-qwen-verify-readiness", b"1")
+    frames, checks = [], []
+    request = {
+        "type": "http",
+        "method": "GET",
+        "path": "/v1/models",
+        "headers": [header] if requested else [],
+    }
+
+    async def health(inner_scope):
+        checks.append(inner_scope)
+        return health_status
+
+    async def app(_scope, _receive, send):
+        await send(
+            {
+                "type": "http.response.start",
+                "status": models_status,
+                "headers": [(b"content-type", b"application/json")],
+            }
+        )
+        await send({"type": "http.response.body", "body": b'{"data":[]}'})
+
+    async def send(message):
+        frames.append(message)
+
+    monkeypatch.setattr(module, "_models_readiness", health)
+    asyncio.run(module.RequestTimelineMiddleware(app)(request, None, send))
+    assert checks == ([request] if requested and models_status == 200 else [])
+    assert len(frames) == 2
+    assert frames[0]["status"] == expected_status
+    assert (header in frames[0]["headers"]) is verified
+    assert frames[1]["body"] == (b"" if expected_status == 503 else b'{"data":[]}')
+
+
 def test_transport_and_id_bridge_observe_without_parsing_or_changing_messages(observer):
     module, events, configs = observer
     original_body = {
