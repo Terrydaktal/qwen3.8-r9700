@@ -9,6 +9,7 @@ from __future__ import annotations
 import ast
 import asyncio
 import copy
+import dataclasses
 import gzip
 import hashlib
 import importlib.util
@@ -187,8 +188,8 @@ def setup_runtime(tmp_path, monkeypatch):
     monkeypatch.setattr(
         runtime,
         "_incremental_boundary_supported",
-        lambda tokenizer: (
-            isinstance(tokenizer, SuffixOnlyTokenizer) or supported(tokenizer)
+        lambda tokenizer, *args: (
+            isinstance(tokenizer, SuffixOnlyTokenizer) or supported(tokenizer, *args)
         ),
     )
     return ledger, AlternateSegmentationTokenizer()
@@ -2125,6 +2126,81 @@ def test_mutating_cached_tokenizer_backend_invalidates_identity_and_fast_path(
     assert runtime._incremental_boundary_supported(tokenizer) is False
 
 
+@pytest.mark.parametrize("change", [None, "backend", "settings"])
+def test_warm_render_authenticates_once_and_rejects_intervening_mutation(
+    setup_runtime, change
+):
+    tokenizer = SuffixOnlyTokenizer()
+    metadata = synthetic_backend_metadata()
+    calls = []
+
+    def serialize():
+        calls.append(1)
+        return json.dumps(metadata)
+
+    tokenizer.backend_tokenizer = SimpleNamespace(to_str=serialize)
+    prepare_suffix_only(tokenizer)
+    calls.clear()
+    req = next_request()
+    value = begin(tokenizer, req=req)
+    assert calls == []
+    if change == "backend":
+        metadata["normalizer"] = {"type": "NFKC"}
+    elif change == "settings":
+        tokenizer.clean_up_tokenization_spaces = True
+    admitted = encode_incremental(value, tokenizer, req)
+    assert len(calls) == 1
+    if change:
+        assert admitted is None
+        canonical = inputs(NEXT)
+        assert runtime.rendered(value, Serving(), canonical) is canonical
+        assert value["token_continuation"]["failed"]
+    else:
+        assert admitted == PROMPT + GENERATED + [ord("N")]
+        runtime.rendered(value, Serving(), inputs(admitted))
+    assert len(calls) == 1
+
+
+def test_preview_decode_witness_requires_exact_prefix_and_token_bytes(
+    setup_runtime, monkeypatch
+):
+    tokenizer = SuffixOnlyTokenizer()
+    prepare_suffix_only(tokenizer)
+    turn = begin(tokenizer, req=next_request())["token_continuation"]
+    previous = turn["ledger"].get_record(turn["identity"])
+    digest = runtime.INCREMENTAL_BACKEND_SHA256
+    decode = tokenizer.decode
+    calls = []
+
+    def count(ids, **kwargs):
+        calls.append(len(ids))
+        return decode(ids, **kwargs)
+
+    monkeypatch.setattr(tokenizer, "decode", count)
+    prefix = "Pxy<|im_end|>"
+
+    def retained(row, rendered, preview=False):
+        return runtime._retained_text(
+            tokenizer,
+            row,
+            rendered,
+            digest,
+            turn["identity"].tokenizer,
+            preview=preview,
+        )
+
+    assert retained(previous, prefix + "preview", preview=True) == prefix
+    assert retained(previous, prefix + "actual") == prefix
+    assert len(calls) == 1
+    assert retained(previous, "changed " + prefix) == prefix
+    assert len(calls) == 2
+    altered = dataclasses.replace(
+        previous, tokens=runtime.journal._pack([ord("Q")], 10)
+    )
+    assert retained(altered, prefix) == "Q"
+    assert len(calls) == 3
+
+
 @pytest.mark.parametrize("path", ["direct", "timeline"])
 def test_incremental_ids_changed_during_input_processing_cannot_be_submitted(
     setup_runtime, path
@@ -2156,3 +2232,139 @@ def test_incremental_ids_changed_during_input_processing_cannot_be_submitted(
     finally:
         runtime.finish(value, False)
         timeline._request.reset(context)
+
+
+@pytest.mark.parametrize("corrupt_boundary", [False, True])
+def test_authenticated_canonical_tool_prefix_needs_only_boundary_decode(
+    setup_runtime, monkeypatch, corrupt_boundary
+):
+    _, tokenizer, cfg, req, raw = completed_tool_roundtrip(setup_runtime, monkeypatch)
+    req.messages[-1]["content"] += " 👩🏽‍🔬 e\u0301\0 <|im_end|>"
+    delegate = tokenizer.decode
+    decoded = []
+
+    def observed(ids, **kwargs):
+        decoded.append(list(ids))
+        return delegate(ids, **kwargs)
+
+    def native_decode(ids, *, skip_special_tokens):
+        value = delegate(
+            ids,
+            skip_special_tokens=skip_special_tokens,
+            clean_up_tokenization_spaces=False,
+        )
+        return value + "?" if corrupt_boundary else value
+
+    monkeypatch.setattr(tokenizer, "decode", observed)
+    monkeypatch.setattr(
+        runtime,
+        "_native_boundary_decoder",
+        lambda *_: SimpleNamespace(decode=native_decode),
+    )
+    value, admitted = encode_tool_roundtrip(tokenizer, cfg, req)
+    assert all(len(ids) < len(raw) for ids in decoded)
+    if corrupt_boundary:
+        assert admitted is None
+        assert value["token_continuation_reason"] == "incremental_decoded_text_changed"
+    else:
+        assert admitted[: len(raw)] == raw
+        assert decoded == [admitted[len(raw) :], [raw[-1], *admitted[len(raw) :]]]
+        assert (
+            value["token_continuation_reason"] == "rendered_assistant_prefix_preserved"
+        )
+
+
+def test_normalized_tool_preview_witness_verifies_full_join_without_second_history_decode(
+    setup_runtime, monkeypatch
+):
+    ledger, tokenizer, cfg, req, raw = completed_tool_roundtrip(
+        setup_runtime, monkeypatch
+    )
+    # This fake tokenizer is deliberately ineligible for the native boundary shortcut.
+    assert (
+        runtime._native_boundary_decoder(
+            tokenizer, runtime.INCREMENTAL_BACKEND_SHA256, END
+        )
+        is None
+    )
+    record = next(iter(ledger._records.values()))
+    raw_text = tokenizer.decode(
+        raw, skip_special_tokens=False, clean_up_tokenization_spaces=False
+    )
+    runtime._decoded_prefixes.append(
+        (
+            (runtime._tokenizer_identity(tokenizer)[0], record.version),
+            record.tokens.digest(),
+            len(raw_text),
+            hashlib.sha256(raw_text.encode()).digest(),
+        )
+    )
+    original = tokenizer.decode
+    decoded = []
+
+    def observed(ids, **kwargs):
+        decoded.append(list(ids))
+        return original(ids, **kwargs)
+
+    monkeypatch.setattr(tokenizer, "decode", observed)
+    _, admitted = encode_tool_roundtrip(tokenizer, cfg, req)
+    assert admitted[: len(raw)] == raw
+    assert raw not in decoded
+    assert admitted in decoded
+
+
+def test_missing_journal_only_stock_path_needs_to_render(setup_runtime):
+    tokenizer = SuffixOnlyTokenizer()
+    req = request()
+    value = begin(tokenizer, req=req)
+    assert encode_incremental(value, tokenizer, req) is None
+    assert tokenizer.render_calls == []
+
+
+def test_native_serialized_identity_tracks_model_fields_and_nested_mutations():
+    from tokenizers import Tokenizer, decoders, models, normalizers
+
+    native = Tokenizer(models.BPE(vocab={"a": 0, "b": 1}, merges=[]))
+    tokenizer = SimpleNamespace(backend_tokenizer=native)
+    seen = set()
+
+    def check():
+        reference = native.to_str().encode()
+        assert native.__getstate__() == reference
+        actual = runtime._backend_identity(tokenizer)
+        assert actual == hashlib.sha256(reference).hexdigest()
+        assert actual not in seen
+        seen.add(actual)
+
+    check()
+    native.normalizer = normalizers.NFKC()
+    check()
+    native.add_special_tokens(["<|im_end|>"])
+    check()
+    native.model.dropout = 0.5
+    check()
+    native.decoder = decoders.ByteLevel()
+    check()
+    native.enable_truncation(max_length=10)
+    check()
+
+
+def test_native_bytelevel_separates_every_byte_at_assistant_end():
+    from tokenizers import Tokenizer, decoders, models, pre_tokenizers
+
+    alphabet = pre_tokenizers.ByteLevel.alphabet()
+    native = Tokenizer(
+        models.BPE(vocab={ch: i for i, ch in enumerate(alphabet)}, merges=[])
+    )
+    native.decoder = decoders.ByteLevel()
+    native.add_special_tokens(["<|im_end|>"])
+    end = native.token_to_id("<|im_end|>")
+    suffix = [native.decode([i], skip_special_tokens=False) for i in range(256)]
+    for before in range(256):
+        old = native.decode([before, end], skip_special_tokens=False)
+        assert old.endswith("<|im_end|>")
+        for after, tail in enumerate(suffix):
+            assert (
+                native.decode([before, end, after], skip_special_tokens=False)
+                == old + tail
+            )

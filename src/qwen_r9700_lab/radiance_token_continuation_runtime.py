@@ -14,6 +14,7 @@ import os
 import re
 import time
 from array import array
+from collections import deque
 
 try:
     import qwen_radiance_token_continuation as journal
@@ -32,6 +33,9 @@ MAX_TEXT_BYTES = 8 * 1024 * 1024
 _ledger = None
 _ledger_pid = None
 _tokenizers = {}
+_UNSET = object()
+# At most eight process-local witnesses, containing only digests and lengths.
+_decoded_prefixes = deque(maxlen=8)
 
 
 def _get(value, name, default=None):
@@ -299,6 +303,7 @@ def _get_ledger():
         _ledger = journal.TokenContinuationLedger()
         _ledger_pid = os.getpid()
         _tokenizers = {}
+        _decoded_prefixes.clear()
     return _ledger
 
 
@@ -306,6 +311,17 @@ def _backend_identity(tokenizer):
     backend = getattr(tokenizer, "backend_tokenizer", None)
     if backend is None:
         return None
+    if type(backend).__module__ == "tokenizers":
+        from tokenizers import Tokenizer
+        from tokenizers import __version__ as native_version
+
+        if type(backend) is Tokenizer and native_version == "0.22.2":
+            # The pinned PyO3 implementation pickles the exact compact JSON as
+            # bytes. Keep authenticating every mutable field without making a
+            # large Python Unicode object and then re-encoding it to UTF-8.
+            encoded = backend.__getstate__()
+            if isinstance(encoded, bytes) and len(encoded) <= 64 * 1024 * 1024:
+                return hashlib.sha256(encoded).hexdigest()
     serialized = backend.to_str()
     if not isinstance(serialized, str) or len(serialized) > 64 * 1024 * 1024:
         raise ValueError("unsupported tokenizer backend")
@@ -315,9 +331,10 @@ def _backend_identity(tokenizer):
     return hashlib.sha256(serialized.encode()).hexdigest()
 
 
-def _incremental_boundary_supported(tokenizer):
+def _incremental_boundary_supported(tokenizer, backend=_UNSET):
     cached = _tokenizers.get(id(tokenizer))
-    backend = _backend_identity(tokenizer)
+    if backend is _UNSET:
+        backend = _backend_identity(tokenizer)
     # The pinned backend isolates BPE/NFC at the non-normalized im_end special
     # token. Unknown tokenizers keep the ordinary full-render path.
     return (
@@ -328,11 +345,24 @@ def _incremental_boundary_supported(tokenizer):
     )
 
 
-def _tokenizer_identity(tokenizer):
+def _tokenizer_identity(tokenizer, backend=_UNSET):
     key = id(tokenizer)
     cached = _tokenizers.get(key)
-    backend = _backend_identity(tokenizer)
-    if cached is not None and cached[0] is tokenizer and cached[3] == backend:
+    if backend is _UNSET:
+        backend = _backend_identity(tokenizer)
+    settings = {
+        "class": type(tokenizer).__qualname__,
+        "name": getattr(tokenizer, "name_or_path", None),
+        "special_tokens": tokenizer.special_tokens_map,
+        "split_special_tokens": getattr(tokenizer, "split_special_tokens", None),
+        "cleanup": getattr(tokenizer, "clean_up_tokenization_spaces", None),
+    }
+    settings_hash = _digest(settings)
+    if (
+        cached is not None
+        and cached[0] is tokenizer
+        and cached[3:] == (backend, settings_hash)
+    ):
         return cached[1:3]
     vocabulary = tokenizer.get_vocab()
     end = tokenizer.convert_tokens_to_ids("<|im_end|>")
@@ -342,20 +372,10 @@ def _tokenizer_identity(tokenizer):
         or vocabulary.get("<|im_end|>") != end
     ):
         raise ValueError("chat boundary is not an authenticated special token")
-    identity = _digest(
-        {
-            "class": type(tokenizer).__qualname__,
-            "name": getattr(tokenizer, "name_or_path", None),
-            "vocabulary": vocabulary,
-            "special_tokens": tokenizer.special_tokens_map,
-            "backend": backend,
-            "split_special_tokens": getattr(tokenizer, "split_special_tokens", None),
-            "cleanup": getattr(tokenizer, "clean_up_tokenization_spaces", None),
-        }
-    )
+    identity = _digest({**settings, "vocabulary": vocabulary, "backend": backend})
     if len(_tokenizers) >= 4:
         _tokenizers.clear()
-    _tokenizers[key] = (tokenizer, identity, end, backend)
+    _tokenizers[key] = (tokenizer, identity, end, backend, settings_hash)
     return identity, end
 
 
@@ -363,6 +383,8 @@ def _report(state, reason, **counts):
     # Fixed reason codes/counts only. Journals and exceptions never enter logs.
     if state is not None:
         state["token_continuation_reason"] = reason
+        if state.get("cache_reuse_preview"):
+            return
     try:
         try:
             import qwen_radiance_cache_telemetry as telemetry
@@ -418,7 +440,14 @@ def begin(state, request, tokenizer, config):
         ):
             return _report(state, "missing_identity")
         ledger = _get_ledger()
-        tokenizer_id, boundary = _tokenizer_identity(tokenizer)
+        cached = _tokenizers.get(id(tokenizer))
+        # A previously bound instance can reserve its chat lease immediately.
+        # Its current content is authenticated in the renderer before the lease
+        # can authorize token substitution or seed another completed journal.
+        known = cached is not None and cached[0] is tokenizer
+        tokenizer_id, boundary = (
+            cached[1:3] if known else _tokenizer_identity(tokenizer)
+        )
         identity = journal.ContinuationIdentity(
             cache_salt=salt,
             model=_digest({"model": _get(request, "model"), "data_abi": abi}),
@@ -464,6 +493,7 @@ def begin(state, request, tokenizer, config):
             "terminal": False,
             "admitted": False,
             "template_supported": False,
+            "tokenizer_check_pending": known,
         }
     except Exception:  # noqa: BLE001 - retain canonical input on unsupported journal data
         _report(state, "setup_unavailable")
@@ -499,11 +529,105 @@ def render_params(state, conversation, kwargs):
 
 def _decode(tokenizer, ids):
     text = tokenizer.decode(
-        list(ids), skip_special_tokens=False, clean_up_tokenization_spaces=False
+        ids if type(ids) is list else list(ids),
+        skip_special_tokens=False,
+        clean_up_tokenization_spaces=False,
     )
     if not isinstance(text, str) or len(text.encode()) > MAX_TEXT_BYTES:
         raise ValueError("continuation text budget exceeded")
     return text
+
+
+def _decode_witness(tokenizer_id, previous):
+    key = (tokenizer_id, previous.version)
+    for existing, raw_digest, chars, digest in reversed(tuple(_decoded_prefixes)):
+        if existing == key and previous.tokens.digest() == raw_digest:
+            return chars, digest
+    return None
+
+
+def _retained_text(tokenizer, previous, rendered, backend, tokenizer_id, *, preview):
+    if backend == INCREMENTAL_BACKEND_SHA256:
+        witness = _decode_witness(tokenizer_id, previous)
+        if witness is not None:
+            chars, digest = witness
+            prefix = rendered[:chars]
+            if (
+                len(prefix) == chars
+                and hashlib.sha256(prefix.encode()).digest() == digest
+            ):
+                return prefix
+    text = _decode(tokenizer, previous.tokens)
+    if preview and backend == INCREMENTAL_BACKEND_SHA256:
+        _decoded_prefixes.append(
+            (
+                (tokenizer_id, previous.version),
+                previous.tokens.digest(),
+                len(text),
+                hashlib.sha256(text.encode()).digest(),
+            )
+        )
+    return text
+
+
+def _canonical_end(previous, conversation, rendered_text):
+    length = previous.canonical_prefix_characters
+    count = previous.message_count
+    if (
+        previous.canonical_prefix_sha256 is None
+        or previous.prompt_tokens is None
+        or type(length) is not int
+        or not 0 < length < len(rendered_text)
+        or type(count) is not int
+        or not isinstance(conversation, (list, tuple))
+        or count >= len(conversation)
+        or _get(conversation[count], "role") != "assistant"
+    ):
+        return None
+    # This check authenticates the actual new rendering back through the real
+    # assistant boundary, including any retroactive changes the template made.
+    if (
+        hashlib.sha256(rendered_text[:length].encode()).hexdigest()
+        == previous.canonical_prefix_sha256
+    ):
+        return length
+    return None
+
+
+def _native_boundary_decoder(tokenizer, backend, boundary):
+    """Recognize the pinned Qwen2 native ByteLevel decoding path only."""
+    if backend != INCREMENTAL_BACKEND_SHA256:
+        return None
+    cls = type(tokenizer)
+    if (
+        cls.__module__ != "vllm.tokenizers.hf"
+        or cls.__qualname__ != "maybe_make_thread_pool.<locals>.TokenizerPool"
+        or "decode" in vars(tokenizer)
+        or "_decode" in vars(tokenizer)
+    ):
+        return None
+    from tokenizers import Tokenizer
+    from tokenizers import __version__ as native_version
+
+    if native_version != "0.22.2":
+        return None
+    from transformers.models.qwen2.tokenization_qwen2 import Qwen2Tokenizer
+    from transformers.tokenization_utils_tokenizers import TokenizersBackend
+    from vllm.tokenizers.hf import ThreadSafeHFTokenizerMixin
+
+    if (
+        not isinstance(tokenizer, Qwen2Tokenizer)
+        or not isinstance(tokenizer, ThreadSafeHFTokenizerMixin)
+        or cls._decode is not TokenizersBackend._decode
+        or cls.decode.__module__ != "vllm.tokenizers.hf"
+        or cls.decode.__qualname__
+        != "maybe_make_thread_pool.<locals>.TokenizerPool.decode"
+    ):
+        return None
+    native = tokenizer.backend_tokenizer
+    if type(native) is Tokenizer and native.id_to_token(boundary) == "<|im_end|>":
+        return native
+    return None
 
 
 def _previous(turn, state):
@@ -540,6 +664,17 @@ def _append(turn, suffix, previous):
     )
 
 
+def _authenticate_render_tokenizer(turn, backend):
+    # Re-read even when the Python object is unchanged: its normalizer, merges,
+    # or special tokens may have been mutated in place since a previous turn.
+    identity, boundary = _tokenizer_identity(turn["tokenizer"], backend)
+    turn["tokenizer_check_pending"] = False
+    if identity != turn["identity"].tokenizer or boundary != turn["boundary"]:
+        turn["failed"] = True
+        return False
+    return True
+
+
 def encode_prompt(
     state, tokenizer, conversation, tools, text_template, resolved_kwargs
 ):
@@ -553,11 +688,13 @@ def encode_prompt(
     if turn is None:
         return None
     try:
-        if (
-            not turn["template_supported"]
-            or tokenizer is not turn["tokenizer"]
-            or not _incremental_boundary_supported(tokenizer)
-        ):
+        if not turn["template_supported"] or tokenizer is not turn["tokenizer"]:
+            _report(state, "incremental_unsupported_tokenizer_or_template")
+            return None
+        backend = _backend_identity(tokenizer)
+        if not _authenticate_render_tokenizer(
+            turn, backend
+        ) or not _incremental_boundary_supported(tokenizer, backend):
             _report(state, "incremental_unsupported_tokenizer_or_template")
             return None
         kwargs = dict(resolved_kwargs)
@@ -578,6 +715,12 @@ def encode_prompt(
                 if not key.startswith("_coherence_")
             },
         )
+        previous = _previous(turn, state)
+        if previous is None:
+            return None
+        if previous.tokens[-1] != turn["boundary"]:
+            _report(state, "unsupported_boundary")
+            return None
         rendered_text = tokenizer.apply_chat_template(
             conversation=conversation,
             tools=tools,
@@ -590,46 +733,52 @@ def encode_prompt(
             or len(rendered_text.encode()) > MAX_TEXT_BYTES
         ):
             raise ValueError("unsupported rendered text")
-        previous = _previous(turn, state)
-        if previous is None:
-            return None
-        if previous.tokens[-1] != turn["boundary"]:
-            _report(state, "unsupported_boundary")
-            return None
-        old_text = _decode(tokenizer, previous.tokens)
-        reconstructed = False
-        if rendered_text.startswith(old_text) and len(rendered_text) > len(old_text):
-            suffix_text = rendered_text[len(old_text) :]
-        else:
-            count = previous.message_count
-            if (
-                previous.canonical_prefix_sha256 is None
-                or previous.prompt_tokens is None
-                or type(count) is not int
-                or not isinstance(conversation, (list, tuple))
-                or count >= len(conversation)
-                or _get(conversation[count], "role") != "assistant"
-            ):
-                _report(state, "incremental_rendered_prefix_changed")
-                return None
-            canonical = _canonical_prefix(
-                tokenizer,
-                conversation[: count + 1],
-                tools,
-                turn["template_text"],
-                kwargs,
-            )
-            if (
-                len(canonical) != previous.canonical_prefix_characters
-                or hashlib.sha256(canonical.encode()).hexdigest()
-                != previous.canonical_prefix_sha256
-                or not rendered_text.startswith(canonical)
-                or len(rendered_text) == len(canonical)
-            ):
-                _report(state, "canonical_history_changed")
-                return None
-            suffix_text = rendered_text[len(canonical) :]
+        native = _native_boundary_decoder(tokenizer, backend, turn["boundary"])
+        canonical_end = _canonical_end(previous, conversation, rendered_text)
+        old_text = None
+        raw_length = None
+        raw_digest = None
+        if (
+            native is not None
+            and canonical_end is not None
+            and previous.message_count + 1 < len(conversation)
+            and _get(conversation[previous.message_count + 1], "role") == "tool"
+        ):
+            # The journal authenticates the exact old IDs and their equivalent
+            # canonical render. Both contain the complete terminal chat marker.
+            length = canonical_end
             reconstructed = True
+        else:
+            witness = _decode_witness(turn["identity"].tokenizer, previous)
+            if witness is None:
+                old_text = _retained_text(
+                    tokenizer,
+                    previous,
+                    rendered_text,
+                    backend,
+                    turn["identity"].tokenizer,
+                    preview=state.get("cache_reuse_preview", False),
+                )
+                raw_length = len(old_text)
+                raw_prefix_matches = rendered_text.startswith(old_text)
+            else:
+                raw_length, raw_digest = witness
+                raw_prefix_matches = (
+                    len(rendered_text) >= raw_length
+                    and hashlib.sha256(rendered_text[:raw_length].encode()).digest()
+                    == raw_digest
+                )
+            reconstructed = not raw_prefix_matches
+            length = canonical_end if reconstructed else raw_length
+            if length is None or len(rendered_text) <= length:
+                reason = (
+                    "canonical_history_changed"
+                    if reconstructed and previous.canonical_prefix_sha256 is not None
+                    else "incremental_rendered_prefix_changed"
+                )
+                _report(state, reason)
+                return None
+        suffix_text = rendered_text[length:]
         suffix = tokenizer.encode(suffix_text, add_special_tokens=False)
         if _decode(tokenizer, suffix) != suffix_text:
             _report(state, "nonlossless_text_roundtrip")
@@ -639,11 +788,34 @@ def encode_prompt(
             _report(state, proposal.reason)
             return None
         ids = list(proposal.tokens)
-        if _decode(tokenizer, ids) != old_text + suffix_text:
+        if native is not None:
+            # The authenticated native ByteLevel decoder concatenates bytes and
+            # decodes UTF-8. UTF-8 cannot combine across the ASCII terminal '>'
+            # byte, even if the suffix starts with invalid continuation bytes.
+            # Check both the actual public decoder and its pinned native basis.
+            at_boundary = [turn["boundary"], *suffix]
+            expected = "<|im_end|>" + suffix_text
+            matches = (
+                native.decode(at_boundary, skip_special_tokens=False) == expected
+                and _decode(tokenizer, at_boundary) == expected
+            )
+        else:
+            joined = _decode(tokenizer, ids)
+            # A raw witness still works when the canonical render rewrote XML.
+            same_prefix = (
+                joined.startswith(old_text)
+                if old_text is not None
+                else hashlib.sha256(joined[:raw_length].encode()).digest() == raw_digest
+            )
+            matches = (
+                same_prefix
+                and len(joined) == raw_length + len(suffix_text)
+                and joined.endswith(suffix_text)
+            )
+        if not matches:
             _report(state, "incremental_decoded_text_changed")
             return None
-        turn["incremental_prompt"] = array("i", ids)
-        turn["incremental_suffix"] = array("i", suffix)
+        turn["incremental_prompt"] = proposal.tokens
         turn["incremental_previous"] = previous
         _report(
             state,
@@ -665,7 +837,9 @@ def rendered(state, serving, engine_inputs):
     if turn is None:
         return engine_inputs
     try:
-        if not turn["template_supported"]:
+        if turn.get("tokenizer_check_pending"):
+            _authenticate_render_tokenizer(turn, _backend_identity(turn["tokenizer"]))
+        if turn.get("failed") or not turn["template_supported"]:
             raise ValueError("unsupported template")
         if len(engine_inputs) != 1 or not isinstance(engine_inputs[0], dict):
             raise ValueError("unsupported input")
@@ -695,16 +869,14 @@ def rendered(state, serving, engine_inputs):
         incremental = turn.get("incremental_prompt")
         if incremental is not None:
             previous = turn["incremental_previous"]
-            proposal = _append(turn, turn["incremental_suffix"], previous)
             max_len = _get(
                 _get(serving, "model_config"),
                 "max_model_len",
                 turn["ledger"].max_tokens,
             )
             if (
-                proposal.tokens is None
-                or list(incremental) != current
-                or list(proposal.tokens) != current
+                not turn["ledger"].verify_rendered_basis(turn["lease"], previous)
+                or not incremental.matches_array(turn["prompt"])
                 or len(current) >= max_len
             ):
                 raise ValueError("incremental admission changed")
@@ -803,12 +975,15 @@ def input_processor(state, ids):
     turn = (state or {}).get("token_continuation")
     if turn is not None:
         prompt = turn.get("prompt")
-        turn["admitted"] = (
-            prompt is not None
-            and ids is not None
-            and len(prompt) == len(ids)
-            and all(a == b for a, b in zip(prompt, ids))
-        )
+        try:
+            turn["admitted"] = (
+                prompt is not None
+                and isinstance(ids, (list, tuple, array, range))
+                and len(prompt) == len(ids)
+                and prompt == array("i", ids)
+            )
+        except (ValueError, TypeError, OverflowError):
+            turn["admitted"] = False
         if not turn["admitted"]:
             turn["failed"] = True
             _report(state, "input_processor_changed")
@@ -968,7 +1143,6 @@ async def prepare_compaction(serving, request, instruction, context_window):
             # but each has its own verified suffix and admission checks.
             for name in (
                 "incremental_prompt",
-                "incremental_suffix",
                 "incremental_previous",
             ):
                 turn.pop(name, None)
@@ -978,6 +1152,8 @@ async def prepare_compaction(serving, request, instruction, context_window):
             if not turn.get("template_supported"):
                 raise ValueError("compaction template is not authenticated")
             admitted = timeline.prefix_rendered(serving, result[1])
+            if turn.get("failed"):
+                raise ValueError("compaction token history is not authenticated")
             if not isinstance(admitted, list) or len(admitted) != 1:
                 raise ValueError("compaction needs one text prompt")
             ids = serving._extract_prompt_components(admitted[0]).token_ids

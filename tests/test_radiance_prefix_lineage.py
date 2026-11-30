@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from array import array
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
@@ -81,9 +82,12 @@ def latest(rows, comparison):
         ([], [], False, True, None),
     ],
 )
+@pytest.mark.parametrize("packed", [False, True])
 def test_exact_first_difference_and_prefix_scope(
-    previous, current, prefix, equal, first
+    previous, current, prefix, equal, first, packed
 ):
+    if packed:
+        previous, current = array("i", previous), array("i", current)
     result = compare_sequences(previous, current, prefix=prefix)
     assert result["equal"] is equal
     assert result.get("first_difference") == first

@@ -46,7 +46,20 @@ _FINGERPRINT_KEY = secrets.token_bytes(32)
 def compare_sequences(previous, current, *, prefix=False):
     """Compare observed CPU sequences without including their contents."""
     limit = min(len(previous), len(current))
-    first = next((i for i in range(limit) if previous[i] != current[i]), None)
+    # The normal path compares two CPU int arrays containing the same prefix.
+    # Use native equality, retaining a precise index for divergent sequences.
+    shared = (
+        isinstance(previous, array)
+        and isinstance(current, array)
+        and previous.typecode == current.typecode
+        and (previous if len(previous) == limit else previous[:limit])
+        == (current if len(current) == limit else current[:limit])
+    )
+    first = (
+        None
+        if shared
+        else next((i for i in range(limit) if previous[i] != current[i]), None)
+    )
     if (
         first is None
         and len(previous) != len(current)

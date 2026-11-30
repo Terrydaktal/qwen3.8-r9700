@@ -499,10 +499,39 @@ def test_invalid_processed_counts_cannot_be_claimed(processed):
     assert not record(ledger, processed_tokens=processed)
 
 
-@pytest.mark.parametrize("count", [-1, 1025, True, "3"])
+@pytest.mark.parametrize("count", [-1, continuation.MAX_TOKENS + 1, True, "3"])
 def test_invalid_message_counts_cannot_be_claimed(count):
     ledger = continuation.TokenContinuationLedger()
     assert not record(ledger, message_count=count)
+
+
+def test_tool_heavy_message_boundary_survives_restart(tmp_path):
+    root = tmp_path / "journal"
+    ledger = continuation.TokenContinuationLedger(root)
+    assert record(ledger, message_count=1025)
+    restored = continuation.TokenContinuationLedger(root)
+    assert restored.get_record(identity()).message_count == 1025
+    assert append_suffix(restored).applied
+
+
+def test_final_basis_verification_rejects_same_version_changed_ids(tmp_path):
+    root = tmp_path / "journal"
+    ledger = continuation.TokenContinuationLedger(root)
+    assert record(ledger)
+    lease = ledger.begin(identity())
+    previous = ledger.get_record(identity())
+    assert ledger.verify_rendered_basis(lease, previous)
+    path = root / (identity().key + ".ctok")
+    payload = bytearray(path.read_bytes()[:-32])
+    payload[-4:] = struct.pack("<I", 105)
+    path.write_bytes(payload + hashlib.sha256(payload).digest())
+    assert not ledger.verify_rendered_basis(lease, previous)
+
+
+def test_signed_range_checked_on_packed_bytes():
+    invalid = continuation.PackedTokenIds(struct.pack("<II", 127, 2**31))
+    with pytest.raises(ValueError, match="invalid token value"):
+        continuation._pack(invalid, 2)
 
 
 def test_packed_tokens_are_immutable_and_repr_hides_values():

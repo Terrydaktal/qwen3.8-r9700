@@ -23,6 +23,7 @@ import re
 import secrets
 import stat
 import struct
+import sys
 import threading
 from array import array
 from collections import OrderedDict
@@ -62,6 +63,8 @@ class PackedTokenIds(Sequence[int]):
         return len(self._data) // 4
 
     def __iter__(self) -> Iterator[int]:
+        if sys.byteorder == "little" and struct.calcsize("I") == 4:
+            return iter(memoryview(self._data).cast("I"))
         return (row[0] for row in struct.iter_unpack("<I", self._data))
 
     def __getitem__(self, index):
@@ -81,6 +84,18 @@ class PackedTokenIds(Sequence[int]):
     def __repr__(self):
         return f"PackedTokenIds(count={len(self)})"
 
+    def matches_array(self, values):
+        if (
+            values.typecode == "i"
+            and values.itemsize == 4
+            and sys.byteorder == "little"
+        ):
+            return self._data == values.tobytes()
+        return list(self) == list(values)
+
+    def digest(self):
+        return hashlib.sha256(self._data).digest()
+
 
 def _pack(values, limit):
     # Never invoke a tensor/array protocol or copy data from a device.
@@ -88,10 +103,13 @@ def _pack(values, limit):
         raise _InvalidJournal("unsupported token container")
     if len(values) > limit:
         raise _InvalidJournal("token budget exceeded")
+    if isinstance(values, PackedTokenIds):
+        # The high byte of every little-endian uint32 must have its sign bit clear.
+        if not values._data[3::4].isascii():
+            raise _InvalidJournal("invalid token value")
+        return values
     if any(type(value) is not int or not 0 <= value < 2**31 for value in values):
         raise _InvalidJournal("invalid token value")
-    if isinstance(values, PackedTokenIds):
-        return values
     packed = array("I", values)
     if packed.itemsize != 4:
         raise _InvalidJournal("unsupported CPU integer size")
@@ -173,6 +191,7 @@ class TokenJournal:
     canonical_prefix_sha256: str | None = field(default=None, repr=False)
     canonical_prefix_characters: int | None = None
     output_identity_format: str = "wire_v1"
+    file_stamp: tuple | None = field(default=None, compare=False, repr=False)
 
     @property
     def raw_ids(self):
@@ -313,7 +332,7 @@ class TokenContinuationLedger:
         finally:
             os.close(fd)
 
-    def _read(self, directory, key):
+    def _read(self, directory, key, *, allow_cached=False):
         try:
             fd = os.open(
                 key + ".ctok",
@@ -324,6 +343,16 @@ class TokenContinuationLedger:
             return None
         try:
             info = self._regular(fd)
+            stamp = (
+                info.st_dev,
+                info.st_ino,
+                info.st_size,
+                info.st_mtime_ns,
+                info.st_ctime_ns,
+            )
+            cached = self._records.get(key) if allow_cached else None
+            if cached is not None and cached.file_stamp == stamp:
+                return cached
             limit = min(self.max_tokens * 4, self.max_bytes) + MAX_HEADER + 44
             if info.st_size > limit or info.st_size < 44:
                 raise _InvalidJournal("invalid journal size")
@@ -335,7 +364,12 @@ class TokenContinuationLedger:
                 parts.append(part)
                 remaining -= len(part)
             encoded = b"".join(parts)
-            if len(encoded) != info.st_size:
+            final_info = os.fstat(fd)
+            if (
+                len(encoded) != info.st_size
+                or final_info.st_mtime_ns != info.st_mtime_ns
+                or final_info.st_ctime_ns != info.st_ctime_ns
+            ):
                 raise _InvalidJournal("journal changed during read")
         finally:
             os.close(fd)
@@ -399,7 +433,7 @@ class TokenContinuationLedger:
             raise _InvalidJournal("invalid processed boundary")
         messages = header["message_count"]
         if messages is not None and (
-            type(messages) is not int or not 0 <= messages <= 1024
+            type(messages) is not int or not 0 <= messages <= MAX_TOKENS
         ):
             raise _InvalidJournal("invalid history boundary")
         prompt_tokens = header.get("prompt_tokens")
@@ -432,6 +466,7 @@ class TokenContinuationLedger:
             canonical_prefix_sha256=prefix_sha,
             canonical_prefix_characters=prefix_characters,
             output_identity_format=identity_format,
+            file_stamp=stamp,
         )
 
     def _remember(self, key, record):
@@ -444,7 +479,7 @@ class TokenContinuationLedger:
         ):
             self._records.popitem(last=False)
 
-    def get_record(self, identity):
+    def get_record(self, identity, *, verify_disk=False):
         with self._lock:
             if not isinstance(identity, ContinuationIdentity):
                 self._last_reason = "invalid_identity"
@@ -452,7 +487,9 @@ class TokenContinuationLedger:
             if self.root is not None:
                 try:
                     with self._directory() as directory, self._disk_lock(directory):
-                        record = self._read(directory, identity.key)
+                        record = self._read(
+                            directory, identity.key, allow_cached=not verify_disk
+                        )
                 except (OSError, ValueError, TypeError):
                     self._health["read_errors"] += 1
                     self._last_reason = "storage_unavailable"
@@ -514,6 +551,15 @@ class TokenContinuationLedger:
             and not active.conflicted
         )
 
+    def verify_rendered_basis(self, lease, previous):
+        """Recheck the lease and authenticate its exact bytes at final admission."""
+        with self._lock:
+            return (
+                self._lease_valid(lease)
+                and lease.base_version == previous.version
+                and self.get_record(lease.identity, verify_disk=True) == previous
+            )
+
     def abort(self, lease):
         with self._lock:
             if not isinstance(lease, ContinuationLease):
@@ -558,7 +604,9 @@ class TokenContinuationLedger:
                 and identity.key in self._active
             ):
                 return self._reject("overlapping_or_stale_request")
-            record = self.get_record(identity)
+            # This fallback returns IDs directly to the engine without a later
+            # rendered-basis check, so authenticate durable contents here.
+            record = self.get_record(identity, verify_disk=True)
             if record is None:
                 return self._reject(self._last_reason)
             if lease is not None and lease.base_version != record.version:
@@ -796,7 +844,8 @@ class TokenContinuationLedger:
                     self._reject("invalid_processed_boundary")
                     return False
                 if message_count is not None and (
-                    type(message_count) is not int or not 0 <= message_count <= 1024
+                    type(message_count) is not int
+                    or not 0 <= message_count <= MAX_TOKENS
                 ):
                     self._reject("invalid_history_boundary")
                     return False
