@@ -1,6 +1,35 @@
-"""Build an isolated candidates-only INT2 DFlash2 head from the pinned implementation."""
+"""Build an isolated INT2 draft-head variant and opt into measured FP8 configs."""
 
 from pathlib import Path
+
+
+# Fix the K tile and split count to preserve the order of the FP32 accumulation.
+GEMM_VARIANTS = {
+    "stock": {},
+    "bn32_w2": {"BLOCK_SIZE_N": 32, "num_warps": 2},
+    "bn64_w2": {"BLOCK_SIZE_N": 64, "num_warps": 2},
+    "bn64_w4": {"BLOCK_SIZE_N": 64, "num_warps": 4},
+    "bn128_w2": {"BLOCK_SIZE_N": 128, "num_warps": 2},
+}
+DRAFT_SHAPES = {(34816, 5120), (5120, 17408), (5120, 25600), (5120, 4096), (6144, 5120)}
+
+
+def install_gemm_configs(module, choices):
+    """Override specific M,N,K launch geometries only when explicitly requested."""
+    if getattr(module._ps_cfg, "_draft_shape_override", False):
+        raise ValueError("FP8 launch configuration already installed")
+    overrides = {}
+    for (m, n, k), name in choices.items():
+        if m != 8 or (n, k) not in DRAFT_SHAPES:
+            raise ValueError(f"unsupported FP8 drafter shape {(m, n, k)}")
+        overrides[m, n, k] = GEMM_VARIANTS[name]
+    stock = module._ps_cfg
+
+    def configured(m, n, k):
+        return {**stock(m, n, k), **overrides.get((m, n, k), {})}
+
+    configured._draft_shape_override = True
+    module._ps_cfg = configured
 
 
 def draft_head_source(stock):

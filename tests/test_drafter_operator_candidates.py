@@ -1,6 +1,7 @@
 import ast
 import importlib.util
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -11,6 +12,19 @@ SPEC = importlib.util.spec_from_file_location(
 )
 candidates = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(candidates)
+
+
+def test_only_requested_decode_shape_is_routed():
+    def original(m, n, k):
+        return {"BLOCK_SIZE_N": 128, "BLOCK_SIZE_K": 128, "NUM_KSPLIT": 1, "num_warps": 4}
+
+    kernels = SimpleNamespace(_ps_cfg=original)
+    candidates.install_gemm_configs(kernels, {(8, 34816, 5120): "bn64_w2"})
+    assert kernels._ps_cfg(8, 34816, 5120) == {**original(8, 34816, 5120), "BLOCK_SIZE_N": 64, "num_warps": 2}
+    for m, n, k in ((7, 34816, 5120), (8, 5120, 17408), (64, 34816, 5120)):
+        assert kernels._ps_cfg(m, n, k) == original(m, n, k)
+    with pytest.raises(ValueError):
+        candidates.install_gemm_configs(kernels, {})
 
 
 def test_other_drafter_head_consumers_retain_dense_kernel_default(tmp_path):

@@ -1,4 +1,4 @@
-"""Compare the stock and candidates-only DFlash2 INT2 heads using the same graph inputs."""
+"""Quick paired graph-replay A/B of the two independent DFlash2 operator changes."""
 
 import argparse
 import hashlib
@@ -70,6 +70,46 @@ def case_report(functions, inputs, repeats, trials):
     }
 
 
+def gemm_cases(model, repeats, trials, generator):
+    import torch
+    import radiance_kernels as kernels
+    from safetensors import safe_open
+
+    cases = {}
+    with safe_open(model / "model.safetensors", framework="pt") as weights:
+        groups = {
+            "gate_up": ["layers.0.mlp.gate_proj", "layers.0.mlp.up_proj"],
+            "down": ["layers.0.mlp.down_proj"],
+            "qkv": [f"layers.0.self_attn.{name}_proj" for name in ("q", "k", "v")],
+            "out": ["layers.0.self_attn.o_proj"],
+            "fc": ["fc"],
+        }
+        for label, names in groups.items():
+            scales = torch.cat([weights.get_tensor(f"{name}.weight_scale_inv") for name in names]).cuda()
+            w = torch.cat([weights.get_tensor(f"{name}.weight") for name in names]).cuda()
+            n, k = w.shape
+            packed = kernels._shuffle_weight(w, (16, 16)).reshape(n // 16, k * 16).contiguous()
+            del w
+            m = 8
+            if (n, k) not in candidates.DRAFT_SHAPES:
+                raise ValueError(f"unexpected drafter shape {n, k}")
+            inputs = []
+            for _ in range(4):
+                bf16 = torch.randn((m, k), generator=generator, device="cuda", dtype=torch.bfloat16)
+                blocks = bf16.float().reshape(m, k // 128, 128)
+                xs = blocks.abs().amax(dim=-1) / 448
+                x = (blocks / xs.unsqueeze(-1)).clamp(-448, 448).to(torch.float8_e4m3fn).reshape(m, k)
+                inputs.append((x, xs))
+            def run(x, xs, variant):
+                config = kernels._ps_cfg(m, n, k) | candidates.GEMM_VARIANTS[variant]
+                return kernels._PS.gemm_a8w8_blockscale_preshuffle(
+                    x, packed, xs, scales, torch.bfloat16, config=config, is_x_scale_tranposed=False)
+            functions = {name: (lambda x, xs, name=name: run(x, xs, name)) for name in candidates.GEMM_VARIANTS}
+            cases[label] = {"shape_mnk": [m, n, k], **case_report(functions, inputs, repeats, trials)}
+            print(label, cases[label]["median_ms"], flush=True)
+    return cases, {"radiance_kernels": digest(kernels.__file__), "aiter_gemm": digest(kernels._PS.__file__)}
+
+
 def head_cases(model, outdir, repeats, trials, generator):
     import torch
     import radiance_drafthead as stock
@@ -110,7 +150,7 @@ def main():
     import torch
 
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--case", choices=("head",), required=True)
+    parser.add_argument("--case", choices=("gemm", "head"), required=True)
     parser.add_argument("--model", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--repeats", type=int, default=40)
@@ -120,7 +160,10 @@ def main():
         parser.error("positive trial counts required")
     generator = torch.Generator(device="cuda").manual_seed(20261126)
     with torch.inference_mode():
-        cases, sources = head_cases(args.model, args.output.parent, args.repeats, args.trials, generator)
+        if args.case == "gemm":
+            cases, sources = gemm_cases(args.model, args.repeats, args.trials, generator)
+        else:
+            cases, sources = head_cases(args.model, args.output.parent, args.repeats, args.trials, generator)
     sources.update({"benchmark": digest(__file__), "variants": digest(candidates.__file__)})
     report = {
         "device": torch.cuda.get_device_name(), "model": args.model.name, "kind": args.case,

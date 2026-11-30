@@ -4,6 +4,7 @@ import argparse
 import ast
 import hashlib
 import json
+import subprocess
 from pathlib import Path
 
 
@@ -11,6 +12,42 @@ def replace(text, old, new):
     if text.count(old) != 1:
         raise ValueError(f"qualified source changed at {old!r}")
     return text.replace(old, new)
+
+
+def norm_source(src):
+    # Only change the destination address and zero-fill fragment padding.
+    src = replace(
+        src,
+        "long sx, long sr, float eps) {",
+        "long sx, long sr, float eps, int rows) {",
+    )
+    src = replace(
+        src,
+        "  __shared__ float partial[THREADS];\n  __shared__ float inverse;",
+        """  const int tile = (row / 16) * (16 * WIDTH) + (row % 16) * 8;
+  if (row >= rows) {
+    for (int col = tid; col < WIDTH; col += THREADS)
+      q[tile + (col / 16) * 256 + ((col / 8) % 2) * 128 + col % 8] = 0;
+    return;
+  }
+  __shared__ float partial[THREADS];
+  __shared__ float inverse;""",
+    )
+    src = replace(
+        src,
+        "q[row * WIDTH + vector * 4 + j]",
+        "q[tile + (vector / 4) * 256 + ((vector / 2) % 2) * 128 + (vector % 2) * 4 + j]",
+    )
+    src = replace(src, "qwen_stock_fp8_norm(", "qwen_prefill_tiled_norm(")
+    for res in ("true", "false"):
+        src = replace(
+            src,
+            f"norm_quant<{res}, T>), dim3(rows)",
+            f"norm_quant<{res}, T>), dim3((rows + 15) / 16 * 16)",
+        )
+    for carry in ("(uint16_t*)carry", "nullptr"):
+        src = replace(src, f"{carry}, sx, sr, eps)", f"{carry}, sx, sr, eps, rows)")
+    return src
 
 
 def bank_kernel(source):
@@ -48,12 +85,33 @@ def bank_kernel(source):
 
 def build(source, output):
     output.mkdir(exist_ok=True, parents=True)
+    norm = source / "stock_fp8_epilogue.hip"
     scan = source / "prepared_prefill_scan.py"
+    hip = output / "prefill_tiled_norm.hip"
+    hip.write_text(norm_source(norm.read_text()))
     indexed = output / "prefill_indexed_kernel.py"
     indexed.write_text(bank_kernel(scan.read_text()))
+    so = output / "prefill_tiled_norm.so"
+    subprocess.run(
+        [
+            "/opt/rocm/bin/hipcc",
+            "-O3",
+            "-std=c++17",
+            "--offload-arch=gfx1201",
+            "-shared",
+            "-fPIC",
+            "-ffp-contract=off",
+            "-mcumode",
+            "-cuid=prefill_tiled_norm",
+            str(hip),
+            "-o",
+            str(so),
+        ],
+        check=True,
+    )
     hashes = {
         p.name: hashlib.sha256(p.read_bytes()).hexdigest()
-        for p in (scan, indexed)
+        for p in (norm, scan, hip, indexed, so)
     }
     (output / "prefill-build.json").write_text(json.dumps(hashes, indent=2) + "\n")
 

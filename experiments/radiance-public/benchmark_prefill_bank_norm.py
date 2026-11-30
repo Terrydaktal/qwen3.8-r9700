@@ -1,6 +1,8 @@
 """Quick matched R9700 operator tests with synthetic activations and public projection weights."""
 
 import argparse
+import hashlib
+import importlib.util
 import json
 import statistics
 from pathlib import Path
@@ -8,7 +10,9 @@ from types import MethodType
 
 import torch
 from gdn_prefill_direct import _prepared_scan_into
-from prefill_bank_norm import hoisted_recurrent, indexed_scan_into
+from prefill_activation_tiles import pack
+from prefill_bank_norm import hoisted_recurrent, indexed_scan_into, load_tiled_norm
+from stock_fp8_epilogue import StockFP8Epilogue
 
 
 def exact(a, b):
@@ -150,17 +154,93 @@ def bias_case(qualification, repeats):
     }
 
 
+def norm_cases(args):
+    from benchmark_mxfp4_prefill_candidate import weights
+
+    index = json.loads((args.model / "model.safetensors.index.json").read_text())[
+        "weight_map"
+    ]
+    native = StockFP8Epilogue(
+        args.qualification / "diagnostics/norm-consistency-v2/build"
+    )
+    direct = load_tiled_norm(args.build)
+    spec = importlib.util.spec_from_file_location("bench.radiance_mxfp4_fp8", args.gemm)
+    ext = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(ext)
+    for kind in ("gdn", "attention", "mlp"):
+        parameters = weights(args.model, index, kind)
+        for rows in args.norm_rows:
+            yield norm_case(kind, rows, native, direct, ext, parameters, args.repeats)
+
+
+def norm_case(kind, rows, native, direct, ext, parameters, repeats):
+    weight, scale, ref, weight_digest = parameters
+    n = weight.shape[0]
+    norm_weight = torch.randn(5120, dtype=torch.bfloat16, device="cuda")
+    x = torch.randn(rows, 5132, device="cuda", dtype=torch.bfloat16)[:, :5120]
+    x[0].zero_()
+    residual = torch.randn_like(x) if rows != 129 or kind != "gdn" else None
+    if residual is not None:
+        residual[0].zero_()
+    params = (x, residual, norm_weight, 1e-6)
+
+    def old():
+        q, sc, carry = native.norm(*params)
+        return pack(q), sc, carry
+
+    def new():
+        return direct(*params)
+
+    oracle = old()
+    candidate = new()
+    if not all(
+        (a is None and b is None) or exact(a, b) for a, b in zip(oracle, candidate)
+    ):
+        raise ValueError("activation bytes, padding, scale, or BF16 residual differs")
+
+    def project(op):
+        tiled, sc, _ = op()
+        output = torch.empty((rows, n), dtype=torch.bfloat16, device="cuda")
+        ext.launch_at(
+            tiled.data_ptr(),
+            weight.data_ptr(),
+            scale.data_ptr(),
+            ref.data_ptr(),
+            sc.data_ptr(),
+            output.data_ptr(),
+            rows,
+            n,
+            5120,
+            torch.cuda.current_stream().cuda_stream,
+        )
+        return output
+
+    if not exact(project(old), project(new)):
+        raise ValueError("direct tiled input projection differs")
+    return {
+        "stage": "input_tiled_norm",
+        "layer": kind,
+        "rows": rows,
+        "columns": n,
+        "weight_sha256": weight_digest,
+        "correctness": "exact full activations, scales, residual, and projected BF16 output",
+        "producer": measure(old, new, repeats),
+        **measure(lambda: project(old), lambda: project(new), repeats),
+    }
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    for opt in ("qualification", "build", "output"):
+    for opt in ("qualification", "model", "gemm", "build", "output"):
         p.add_argument("--" + opt, type=Path, required=True)
+    p.add_argument("--norm-rows", type=int, nargs="+", default=(129, 1648))
     p.add_argument("--bank-rows", type=int, nargs="+", default=(129, 1648, 3296))
     p.add_argument("--repeats", type=int, default=9)
     p.add_argument(
         "--modes",
         nargs="+",
-        choices=("bias", "bank"),
-        default=("bias", "bank"),
+        choices=("bias", "bank", "norm"),
+        default=("bias", "bank", "norm"),
     )
     args = p.parse_args()
     torch.manual_seed(20261126)
@@ -169,6 +249,7 @@ def main():
         "device": torch.cuda.get_device_name(),
         "cases": [],
         "build": json.loads((args.build / "prefill-build.json").read_text()),
+        "gemm_sha256": hashlib.sha256(args.gemm.read_bytes()).hexdigest(),
     }
 
     def record(case):
@@ -190,6 +271,9 @@ def main():
     if "bank" in args.modes:
         for rows in args.bank_rows:
             record(scan(rows, args.repeats))
+    if "norm" in args.modes:
+        for case in norm_cases(args):
+            record(case)
 
 
 if __name__ == "__main__":

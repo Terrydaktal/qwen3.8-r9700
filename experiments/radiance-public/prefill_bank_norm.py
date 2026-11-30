@@ -1,9 +1,76 @@
 """Opt-in single-sequence prefill and indexed-decode data-movement experiments."""
 
+import ctypes
+import hashlib
 import inspect
+import json
+from pathlib import Path
 from types import MethodType
 
 import torch
+
+
+def load_tiled_norm(build):
+    from stock_fp8_epilogue import StockFP8Epilogue
+
+    build = Path(build)
+    binary = build / "prefill_tiled_norm.so"
+    manifest = json.loads((build / "prefill-build.json").read_text())
+    if hashlib.sha256(binary.read_bytes()).hexdigest() != manifest[binary.name]:
+        raise ValueError("tiled norm binary changed")
+    library = ctypes.CDLL(str(binary))
+    launch = library.qwen_prefill_tiled_norm
+    launch.argtypes = [ctypes.c_void_p] * 6 + [
+        ctypes.c_int,
+        ctypes.c_long,
+        ctypes.c_long,
+        ctypes.c_float,
+        ctypes.c_void_p,
+    ]
+    launch.restype = ctypes.c_int
+
+    def tiled_norm(x, residual, weight, epsilon):
+        StockFP8Epilogue.admit(x, 5120, max_rows=2048)
+        m = x.shape[0]
+        if (
+            not 64 < m <= 2048
+            or weight.shape != (5120,)
+            or not weight.is_contiguous()
+            or weight.dtype != x.dtype
+            or weight.device != x.device
+        ):
+            raise ValueError("unsupported tiled prefill weight/shape")
+        if residual is not None:
+            StockFP8Epilogue.admit(residual, 5120, max_rows=2048)
+            if residual.shape != x.shape or residual.device != x.device:
+                raise ValueError("unsupported tiled prefill residual")
+        tiled = torch.empty(
+            ((m + 15) // 16) * 16 * 5120, device=x.device, dtype=torch.uint8
+        )
+        scale = torch.empty((m, 1), device=x.device, dtype=torch.float32)
+        carry = (
+            torch.empty_like(x, memory_format=torch.contiguous_format)
+            if residual is not None
+            else None
+        )
+        code = launch(
+            x.data_ptr(),
+            residual.data_ptr() if residual is not None else None,
+            weight.data_ptr(),
+            tiled.data_ptr(),
+            scale.data_ptr(),
+            carry.data_ptr() if carry is not None else None,
+            m,
+            x.stride(0),
+            residual.stride(0) if residual is not None else 0,
+            epsilon,
+            torch.cuda.current_stream().cuda_stream,
+        )
+        if code:
+            raise RuntimeError(f"tiled prefill norm failed: {code}")
+        return tiled, scale, carry
+
+    return tiled_norm
 
 
 def indexed_scan_into(bank, slot, resumed, mixed, a, b, alog, bias, output):
@@ -195,3 +262,113 @@ def install_bias(worker):
     hooks.replace(type(adapter), "__call__", hoisted_recurrent(adapter, widened))
     worker._qwen_performance_repairs._decode_bias_hooks = hooks
     return {"cached_layer_biases": len(widened)}
+
+
+def install_input_norm(worker, build):
+    """Use a distinct three-dimensional byte tensor on the admitted producer/consumer edge."""
+    import functools
+
+    import radiance_mxfp4 as gemm
+    from qwen_r9700_lab.conformance_instrumentation import HookSet
+
+    perf = worker._qwen_performance_repairs
+    if not perf.fp8_stream or not perf.manifest["prefill_alignment"].get("input_tiles"):
+        raise ValueError(
+            "direct input tiles need the qualified FP8 stream and tiled consumer"
+        )
+    cores = [
+        m
+        for m in worker.model_runner.model.modules()
+        if type(m).__name__ == "Qwen3_5Model"
+    ]
+    if len(cores) != 1 or len(cores[0].layers) != 64:
+        raise ValueError("unexpected decoder inventory")
+    norm = load_tiled_norm(build)
+    calls = {"norm": 0, "projection": 0}
+    hooks = HookSet()
+
+    @torch.library.custom_op(
+        "coherence_prefill::norm_tiles",
+        mutates_args=(),
+        schema="(Tensor x, Tensor? residual, Tensor weight, float eps) -> (Tensor, Tensor, Tensor?)",
+    )
+    def produce(
+        x: torch.Tensor, residual: torch.Tensor | None, weight: torch.Tensor, eps: float
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        data, scale, carry = norm(x, residual, weight, eps)
+        calls["norm"] += 1
+        return data.reshape(x.shape[0], 320, 16), scale, carry
+
+    @produce.register_fake
+    def fake(x, residual, weight, eps):
+        return (
+            x.new_empty((x.shape[0], 320, 16), dtype=torch.uint8),
+            x.new_empty((x.shape[0], 1), dtype=torch.float32),
+            torch.empty_like(x, memory_format=torch.contiguous_format)
+            if residual is not None
+            else None,
+        )
+
+    op = gemm.mxfp4_linear_pq
+    previous = op._backend_fns.get("cuda", op._init_fn)
+    hooks.replace(op, "_backend_fns", dict(op._backend_fns))
+
+    @op.register_kernel("cuda")
+    def project(q, scale, weight, weight_scale, ref):
+        if q.ndim != 3 or q.shape[1:] != (320, 16) or q.dtype != torch.uint8:
+            return previous(q, scale, weight, weight_scale, ref)
+        m, n = q.shape[0], weight.shape[0]
+        if (
+            m % 16
+            or not 64 < m <= 2048
+            or n not in (14336, 16480, 34816)
+            or weight.shape != (n, 2560)
+            or weight_scale.shape != (160, n)
+            or ref.shape != (n,)
+            or scale.numel() != m
+            or scale.dtype != torch.float32
+            or any(
+                t.device != q.device or not t.is_contiguous()
+                for t in (q, scale, weight, weight_scale, ref)
+            )
+            or any(t.dtype != torch.uint8 for t in (weight, weight_scale, ref))
+        ):
+            raise ValueError("invalid input for the direct tiled projection")
+        out = torch.empty((m, n), device=q.device, dtype=torch.bfloat16)
+        gemm._ext.launch_at(
+            q.data_ptr(),
+            weight.data_ptr(),
+            weight_scale.data_ptr(),
+            ref.data_ptr(),
+            scale.data_ptr(),
+            out.data_ptr(),
+            m,
+            n,
+            5120,
+            torch.cuda.current_stream().cuda_stream,
+        )
+        calls["projection"] += 1
+        return out
+
+    def wrap(module):
+        original = module.forward
+
+        @functools.wraps(original)
+        def forward(x, residual=None):
+            # Keep the logical M visible to all upstream users of q.size(0).
+            # Partial tiles would require hidden storage past that extent.
+            if not 128 <= x.shape[0] <= 1648 or x.shape[0] % 16:
+                return original(x, residual)
+            q, scale, carry = produce(
+                x, residual, module.weight, module.variance_epsilon
+            )
+            return ((q, scale), carry) if residual is not None else (q, scale)
+
+        return forward
+
+    for layer in cores[0].layers:
+        for name in ("input_layernorm", "post_attention_layernorm"):
+            module = getattr(layer, name)
+            hooks.replace(module, "forward", wrap(module))
+    perf._input_tiled_hooks = hooks
+    return calls
