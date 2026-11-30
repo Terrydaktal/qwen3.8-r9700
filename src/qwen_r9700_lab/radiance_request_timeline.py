@@ -58,6 +58,18 @@ def _hash(value):
         return None
 
 
+def _client_attempt_id(scope):
+    """Accept one opaque client timing header without changing admission."""
+    attempt = None
+    for name, value in scope.get("headers", ()):
+        if name.lower() != b"x-qwen-timing-id":
+            continue
+        if attempt is not None or not re.fullmatch(rb"[0-9a-f]{32}", value):
+            return None
+        attempt = value
+    return hashlib.sha256(attempt).hexdigest() if attempt is not None else None
+
+
 def _context():
     state = _request.get()
     return dict(state["identities"]) if state is not None else {}
@@ -426,7 +438,11 @@ class RequestTimelineMiddleware:
             "observed": set(),
         }
         token = _request.set(state)
-        _emit("http_request", point_ns=entered)
+        # Only the HTTP arrival bridges the independently generated client
+        # attempt to this server request. The digest never affects serving.
+        attempt = _client_attempt_id(scope)
+        bridge = {"client_attempt_id": attempt} if attempt is not None else {}
+        _emit("http_request", point_ns=entered, **bridge)
         body_started = None
         body_complete = False
         stream_complete = False

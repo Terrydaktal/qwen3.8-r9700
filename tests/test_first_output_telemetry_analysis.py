@@ -9,6 +9,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 HTTP, EXTERNAL, INTERNAL, OTHER = (character * 64 for character in "abcd")
 CLOCK = "e" * 64
+ATTEMPT = "f" * 64
 
 
 @pytest.fixture
@@ -148,6 +149,111 @@ def test_all_explicit_identity_namespaces_resolve_same_request(analyzer, identif
     result = analyzer.analyze_request(request_records(), identifier, healthy())
     assert result["status"] == "COMPLETE"
     assert result["window"]["elapsed_ms"] == 220
+
+
+def test_client_attempt_selects_the_same_exact_backend_request(analyzer):
+    records = request_records()
+    records[0]["client_attempt_id"] = ATTEMPT
+    attempt = analyzer.analyze_request(records, ATTEMPT, healthy())
+    backend = analyzer.analyze_request(records, INTERNAL, healthy())
+    assert attempt["status"] == "COMPLETE"
+    assert len(attempt["timeline"]) == len(records)
+    assert attempt["timeline"] == backend["timeline"]
+    assert attempt["timeline"][0]["client_attempt_id"] == ATTEMPT
+
+
+def test_client_attempt_finds_an_http_failure_before_engine_admission(analyzer):
+    records = [
+        event("http_request", 100, http_request_id=HTTP, client_attempt_id=ATTEMPT),
+        event("http_headers", 110, sequence=2, http_request_id=HTTP, status_code=503),
+        event("http_end", 111, sequence=3, http_request_id=HTTP, success=True),
+    ]
+    result = analyzer.analyze_request(records, ATTEMPT, healthy())
+    assert result["status"] == "INCOMPLETE"
+    assert "missing_internal_id_bridge" in result["incomplete_reasons"]
+    assert "missing_http_start" not in result["incomplete_reasons"]
+    assert result["latencies"]["http_headers_ms"] == 10
+    assert result["timeline"][1]["status_code"] == 503
+
+
+def test_reused_client_attempt_is_ambiguous_without_merging_backend_requests(analyzer):
+    records = request_records()
+    records[0]["client_attempt_id"] = ATTEMPT
+    records.append(event("http_request", 351, sequence=11, http_request_id=OTHER, client_attempt_id=ATTEMPT))
+    result = analyzer.analyze_request(records, ATTEMPT, healthy())
+    assert result["status"] == "INCOMPLETE"
+    assert "ambiguous_client_attempt_id" in result["incomplete_reasons"]
+    assert not result["timeline"]
+    selected = analyzer.analyze_request(records, INTERNAL, healthy())
+    assert selected["status"] == "COMPLETE"
+    assert len(selected["timeline"]) == len(records) - 1
+
+
+def tool_cycle(response, *, trace="1" * 32, **values):
+    return {
+        "schema": "urn:coherence:pi-tool-cycle:v1", "kind": "response", "pid": 301,
+        "sequence": response + 8, "cycle_id": "2" * 32, "trace_id": trace,
+        "response": response, "previous_response": response - 1 if response > 1 else None,
+        "outcome": "stop", "recorder": {"dropped": 0, "errors": 0}, **values,
+    }
+
+
+def test_tool_cycle_cli_joins_backend_and_scopes_client_predecessor(analyzer, tmp_path, capsys):
+    backend = request_records()
+    backend[0]["client_attempt_id"] = ATTEMPT
+    first = tool_cycle(1, outcome="toolUse", tools=[{
+        "ordinal": 1, "name": "UNTRUSTED_TEXT", "startedMs": 12.6, "readyMs": 18.4,
+        "phases": {"executeMs": 3.2, "arbitrary_field": 3},
+        "archive": {"writeArchiveMs": 0.4, "file": "UNTRUSTED_TEXT"},
+        "dispatch": {"extensionMs": 0.7}, "persistenceMs": 0.5,
+    }])
+    continuation = tool_cycle(2, client={"firstRenderableOutput": 57.2, "unknown": "UNTRUSTED_TEXT"}, provider={
+        "startMs": 29, "responseIdSha256": EXTERNAL,
+        "points": {"firstChunk": 25, "firstContent": 28, "terminal": float("inf")},
+        "preparation": {"startMs": 20.5, "readyMs": 26, "transformMs": 2},
+        "attempts": [{"number": 1, "idSha256": ATTEMPT, "headersMs": 13, "failureCode": "UNTRUSTED_TEXT"}],
+    }, continuation={"fromResponse": 1, "totalMs": 38.8, "firstOutputObserved": True,
+                     "providerToFetchMs": 2, "fetchToBoundaryMs": 18, "unattributedMs": 5.1})
+    cache_log, cycle_log = tmp_path / "cache.jsonl", tmp_path / "cycle.jsonl"
+    cache_log.write_text("\n".join(map(json.dumps, backend)))
+    unrelated = tool_cycle(1, trace="3" * 32, tools=[])
+    cycle_log.write_text("\n".join(map(json.dumps, (first, continuation, unrelated, first))))
+    analyzer.main(["--cache-log", str(cache_log), "--request-id", INTERNAL, "--pi-tool-cycle-log", str(cycle_log)])
+    output = capsys.readouterr().out
+    cycles = json.loads(output)["client_tool_cycles"]
+    assert cycles["matched_by"] == ["external_response_id", "client_attempt_id"]
+    assert cycles["coverage"]["status"] == "COMPLETE"
+    assert cycles["previous_response"]["trace_id"] == cycles["response"]["trace_id"]
+    tool = cycles["previous_response"]["tools"][0]
+    assert tool["phases"] == {"executeMs": 3.2}
+    assert tool["archive"] == {"writeArchiveMs": 0.4}
+    assert tool["dispatch"] == {"extensionMs": 0.7} and tool["persistenceMs"] == 0.5
+    assert cycles["response"]["provider"]["preparation"] == {"startMs": 20.5, "readyMs": 26, "transformMs": 2}
+    assert cycles["response"]["provider"]["points"] == {"firstChunk": 25, "firstContent": 28}
+    assert cycles["response"]["continuation"] == continuation["continuation"]
+    assert "UNTRUSTED_TEXT" not in output
+
+
+def test_tool_cycle_preadmission_attempt_and_missing_history_are_explicit(analyzer):
+    response = tool_cycle(2, outcome="error", provider={
+        "attemptCount": 9, "attempts": [{"idSha256": ATTEMPT, "failedMs": 0.6, "failureCode": "ECONNREFUSED"}],
+    })
+    unrelated = tool_cycle(1, trace="4" * 32)
+    result = analyzer.analyze_pi_tool_cycles([response, unrelated], ATTEMPT, set(), set())
+    assert result["matched_by"] == ["client_attempt_id"]
+    assert result["response"]["provider"]["attempts"][0]["failureCode"] == "ECONNREFUSED"
+    assert result["previous_response"] is None
+    assert set(result["coverage"]["incomplete_reasons"]) == {
+        "backend_identity_unobserved", "client_record_truncated", "missing_or_ambiguous_previous_response",
+    }
+
+
+def test_tool_cycle_ambiguous_exact_joins_do_not_return_either_response(analyzer):
+    response = tool_cycle(1, provider={"responseIdSha256": EXTERNAL})
+    conflicting = {**response, "outcome": "error"}
+    result = analyzer.analyze_pi_tool_cycles([response, conflicting], INTERNAL, {EXTERNAL}, set())
+    assert result["coverage"]["incomplete_reasons"] == ["ambiguous_client_response"]
+    assert result["response"] is None
 
 
 def test_unrelated_requests_and_prior_process_are_not_joined(analyzer):

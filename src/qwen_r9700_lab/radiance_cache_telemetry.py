@@ -51,6 +51,7 @@ _MAX_CACHE_LOADS = 64
 # No paths, exception messages, keys, token values, pointers or tensor contents.
 _IDENTITIES = {
     "chat_id",
+    "client_attempt_id",
     "generation",
     "request_id",
     "external_request_id",

@@ -12,8 +12,11 @@ from pathlib import Path
 SCHEMA = "urn:coherence:cache-job-timings:v1"
 ROUND_SCHEMA = "urn:qwen-r9700:decode-rounds:v1"
 PI_LINEAGE_SCHEMA = "urn:coherence:pi-prefix-lineage:v1"
+PI_TOOL_CYCLE_SCHEMA = "urn:coherence:pi-tool-cycle:v1"
 IDENTITIES = ("request_id", "external_request_id", "http_request_id")
 HEX_ID = re.compile(r"[0-9a-f]{64}\Z")
+CYCLE_ID = re.compile(r"[0-9a-f]{32}\Z")
+MAX_SAFE_NUMBER = 2**53 - 1
 
 # Envelopes, observer work and point markers do not explain what happens
 # inside a request. Preserve them in the timeline without claiming coverage.
@@ -133,6 +136,162 @@ def _valid_event(event):
         and type(event.get("end_ns")) is int
         and 0 <= event["start_ns"] <= event["end_ns"]
     )
+
+
+def _number_fields(value, names):
+    if not isinstance(value, dict):
+        return {}
+    return {
+        name: value[name]
+        for name in names.split()
+        if type(value.get(name)) in (int, float) and 0 <= value[name] <= MAX_SAFE_NUMBER
+    }
+
+
+def _bounded_objects(value, limit):
+    if isinstance(value, list):
+        return [item for item in value[:limit] if isinstance(item, dict)]
+    return []
+
+
+def _digest_field(value):
+    return value if isinstance(value, str) and HEX_ID.fullmatch(value) else None
+
+
+def _enum(value, allowed):
+    return value if isinstance(value, str) and value in allowed else None
+
+
+def _pi_tool_cycle_row(row):
+    """Project only the recorder's known numeric fields and fixed outcomes."""
+    if not isinstance(row, dict) or row.get("schema") != PI_TOOL_CYCLE_SCHEMA or row.get("kind") != "response":
+        return None
+    if not all(type(row.get(key)) is int and 0 < row[key] <= MAX_SAFE_NUMBER for key in ("pid", "sequence", "response")):
+        return None
+    if not all(isinstance(row.get(key), str) and CYCLE_ID.fullmatch(row[key]) for key in ("trace_id", "cycle_id")):
+        return None
+    previous = row.get("previous_response")
+    if not (previous is None and row["response"] == 1 or type(previous) is int and previous == row["response"] - 1 > 0):
+        return None
+    provider = row.get("provider")
+    provider_record = None
+    if isinstance(provider, dict):
+        provider_record = {
+            **_number_fields(provider, "startMs attemptCount"),
+            "responseIdSha256": _digest_field(provider.get("responseIdSha256")),
+            "points": _number_fields(provider.get("points"), "lineageContext conversionStart conversionEnd payloadHooksStart payloadHooksEnd wireObservationStart sdkDispatch responseHookStart responseHookEnd firstChunk firstContent streamReadEnd responseAssemblyEnd terminal"),
+            "preparation": _number_fields(provider.get("preparation"), "startMs readyMs transformMs convertMs authMs totalMs"),
+            "arguments": _number_fields(provider.get("arguments"), "incrementalCount incrementalMs finalCount finalMs rejected"),
+            "attempts": [
+                {
+                    **_number_fields(attempt, "number startedMs headersMs failedMs status"),
+                    "idSha256": _digest_field(attempt.get("idSha256")),
+                    "failureCode": _enum(attempt.get("failureCode"), (
+                        "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_HEADERS_TIMEOUT", "UND_ERR_BODY_TIMEOUT",
+                        "UND_ERR_SOCKET", "UND_ERR_ABORTED", "UND_ERR_DESTROYED", "UND_ERR_CLOSED",
+                        "ECONNREFUSED", "ECONNRESET", "ECONNABORTED", "ETIMEDOUT", "EPIPE",
+                        "ENETUNREACH", "EHOSTUNREACH", "ENOTFOUND", "EAI_AGAIN", "ABORT_ERR",
+                    )),
+                }
+                for attempt in _bounded_objects(provider.get("attempts"), 8)
+            ],
+        }
+    continuation = row.get("continuation")
+    continuation_record = None
+    if isinstance(continuation, dict):
+        continuation_record = _number_fields(
+            continuation,
+            "fromResponse totalMs postResultMs beforePreparationMs compactionMs gateMs queueMs "
+            "providerToFetchMs fetchToBoundaryMs unattributedMs",
+        )
+        if type(continuation.get("firstOutputObserved")) is bool:
+            continuation_record["firstOutputObserved"] = continuation["firstOutputObserved"]
+    return {
+        **{key: row[key] for key in ("pid", "trace_id", "sequence", "cycle_id", "response")},
+        "previous_response": previous,
+        "outcome": _enum(row.get("outcome"), ("stop", "toolUse", "length", "error", "aborted", "unobserved")),
+        **_number_fields(row, "assistantPersistenceMs continuationGateMs omittedTools omittedArguments"),
+        "client": _number_fields(row.get("client"), "nextAgentStart payloadHook headersHook firstOutput firstRenderableOutput assistantReady firstResultMessage lastResultMessage resultsReady turnEnd compactionStart compactionEnd agentEnd terminal"),
+        "tools": [
+            {
+                **_number_fields(tool, "ordinal startedMs readyMs messageHookMs persistenceMs"),
+                "outcome": _enum(tool.get("outcome"), ("success", "error", "blocked", "aborted", "invalid", "missing", "truncated")),
+                "phases": _number_fields(tool.get("phases"), "prepareMs validationMs beforeHookMs dispatchWaitMs executeMs updatesDrainMs resultHooksMs totalMs"),
+                "dispatch": _number_fields(tool.get("dispatch"), "extensionMs subscriberMs"),
+                "archive": _number_fields(tool.get("archive"), "readFullResultMs inspectMs writeArchiveMs summaryMs archivedBytes"),
+                "result": _number_fields(tool.get("result"), "textBytes images"),
+            }
+            for tool in _bounded_objects(row.get("tools"), 64)
+        ],
+        "arguments": [_number_fields(arg, "index startedMs parsedMs") for arg in _bounded_objects(row.get("arguments"), 64)],
+        "usage": _number_fields(row.get("usage"), "input output reasoning cacheRead"),
+        "toolBatch": _number_fields(row.get("toolBatch"), "wallMs coveredMs summedMs"),
+        "provider": provider_record,
+        "continuation": continuation_record,
+        "recorder": _number_fields(row.get("recorder"), "enqueued written dropped errors rotations retired retention_errors pending sequence"),
+    }
+
+
+def analyze_pi_tool_cycles(records, request_id, external_ids, attempt_ids, *, invalid_records=0):
+    """Attach one response and its immediate predecessor by explicit IDs only."""
+    response_keys = external_ids | {request_id}
+    attempt_keys = attempt_ids | {request_id}
+    groups = defaultdict(list)
+    for row in records:
+        projected = _pi_tool_cycle_row(row)
+        if projected is None:
+            invalid_records += 1
+            continue
+        key = tuple(projected[field] for field in ("pid", "trace_id", "cycle_id", "response"))
+        if projected not in groups[key]:
+            groups[key].append(projected)
+    matches = []
+    for key, rows in groups.items():
+        for row in rows:
+            provider = row["provider"] or {}
+            joins = []
+            if provider.get("responseIdSha256") in response_keys:
+                joins.append("external_response_id")
+            if any(attempt["idSha256"] in attempt_keys for attempt in provider.get("attempts", ())):
+                joins.append("client_attempt_id")
+            if joins:
+                matches.append((key, row, joins))
+
+    response = previous = None
+    joins = []
+    gaps = []
+    if invalid_records:
+        gaps.append("invalid_client_records")
+    if not matches:
+        gaps.append("missing_client_response")
+    elif len(matches) != 1 or len(groups[matches[0][0]]) != 1:
+        gaps.append("ambiguous_client_response")
+    else:
+        key, response, joins = matches[0]
+        if response["previous_response"] is not None:
+            history = groups.get((*key[:3], response["previous_response"]), ())
+            if len(history) == 1 and history[0]["sequence"] < response["sequence"]:
+                previous = history[0]
+            else:
+                gaps.append("missing_or_ambiguous_previous_response")
+        if not external_ids and not attempt_ids:
+            gaps.append("backend_identity_unobserved")
+        for row in (response, previous):
+            if row is None:
+                continue
+            attempt_count = (row["provider"] or {}).get("attemptCount", 0)
+            if row.get("omittedTools") or row.get("omittedArguments") or attempt_count > 8:
+                gaps.append("client_record_truncated")
+            if any(row["recorder"].get(key) for key in ("dropped", "errors", "retention_errors")):
+                gaps.append("client_recorder_loss")
+    return {
+        "response": response,
+        "previous_response": previous,
+        "matched_by": joins,
+        "coverage": {"status": "INCOMPLETE" if gaps else "COMPLETE",
+                     "incomplete_reasons": sorted(set(gaps)), "invalid_records": invalid_records},
+        "clock": "Client cycle offsets are monotonic within one Pi process. Provider points are relative to provider start. No client and backend clocks are subtracted.",
+    }
 
 
 def analyze_prefix_lineage(matches, *, evidence_gaps=()):
@@ -607,6 +766,21 @@ def analyze_request(
     valid = [event for event in events if _valid_event(event)]
     invalid_records += len(events) - len(valid)
     linked = {(name, request_id) for name in IDENTITIES}
+    reasons = []
+    # A client attempt can select one HTTP arrival. Never use the attempt as a
+    # reverse link: a repeated client ID must not merge two server requests.
+    attempt_arrivals = {
+        event["http_request_id"]
+        for event in valid
+        if event["stage"] == "http_request"
+        and event.get("client_attempt_id") == request_id
+        and isinstance(event.get("http_request_id"), str)
+        and HEX_ID.fullmatch(event["http_request_id"])
+    }
+    if len(attempt_arrivals) == 1:
+        linked.add(("http_request_id", attempt_arrivals.pop()))
+    elif attempt_arrivals:
+        reasons.append("ambiguous_client_attempt_id")
     # Only bridges can connect namespace-specific identifiers. A background
     # record's active-chat snapshot must never bring another request into scope.
     while True:
@@ -634,7 +808,6 @@ def analyze_request(
     by_stage = defaultdict(list)
     for event in matches:
         by_stage[event["stage"]].append(event)
-    reasons = []
     clocks = {row.get("clock_id") for row in matches}
     clock_verified = (
         len(clocks) == 1
@@ -793,6 +966,9 @@ def analyze_request(
                 },
             }
         )
+        attempt = row.get("client_attempt_id")
+        if row["stage"] == "http_request" and isinstance(attempt, str) and HEX_ID.fullmatch(attempt):
+            timeline[-1]["client_attempt_id"] = attempt
         if window_valid and row["stage"] not in REQUEST_ENVELOPES:
             first, last = max(start, row["start_ns"]), min(end, row["end_ns"])
             if last > first:
@@ -1024,10 +1200,16 @@ def main(argv=None):
         action="append",
         help="optional Pi prefix-lineage JSONL files, joined by streamed response identity",
     )
+    parser.add_argument(
+        "--pi-tool-cycle-log",
+        type=Path,
+        action="append",
+        help="optional Pi tool-cycle JSONL files, joined by response or physical HTTP attempt identity",
+    )
     parser.add_argument("--health", type=Path, action="append")
     parser.add_argument(
         "--request-id",
-        help="Hashed HTTP, external or internal request ID for first-output analysis",
+        help="Hashed HTTP, external, internal or client-attempt ID for first-output analysis",
     )
     parser.add_argument("--threshold-ms", type=float, default=65)
     parser.add_argument("--output", type=Path)
@@ -1048,9 +1230,18 @@ def main(argv=None):
             pi_lineage=pi_rows,
             invalid_pi_records=bad_pi,
         )
+        if args.pi_tool_cycle_log:
+            cycles, bad_cycles = read_records(args.pi_tool_cycle_log, PI_TOOL_CYCLE_SCHEMA)
+            external = {value for row in result["timeline"] if (value := _digest_field(row.get("external_request_id")))}
+            attempts = {value for row in result["timeline"] if (value := _digest_field(row.get("client_attempt_id")))}
+            result["client_tool_cycles"] = analyze_pi_tool_cycles(
+                cycles, args.request_id, external, attempts, invalid_records=bad_cycles
+            )
     else:
         if args.pi_lineage_log:
             parser.error("--pi-lineage-log requires --request-id")
+        if args.pi_tool_cycle_log:
+            parser.error("--pi-tool-cycle-log requires --request-id")
         if not args.round_log:
             parser.error("--round-log is required unless --request-id is supplied")
         rounds, bad_rounds = read_records(args.round_log, ROUND_SCHEMA)

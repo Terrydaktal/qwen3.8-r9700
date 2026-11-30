@@ -186,6 +186,26 @@ def test_http_entry_includes_initial_recorder_work(observer, monkeypatch):
     assert events[-1]["end_ns"] == 1000 and not events[-1]["success"]
 
 
+@pytest.mark.parametrize("values", [[], [b"A" * 32], [b"a" * 31], [b"a" * 33], [b"a" * 32, b"b" * 32]])
+def test_invalid_or_duplicate_timing_ids_do_not_change_http_behavior(observer, values):
+    module, events, _ = observer
+    request = {**scope(), "headers": [(b"x-qwen-timing-id", value) for value in values]}
+    response = {"type": "http.response.start", "status": 503, "headers": []}
+    seen = []
+
+    async def app(received_scope, _receive, send):
+        assert received_scope is request
+        await send(response)
+
+    async def send(message):
+        seen.append(message)
+
+    asyncio.run(module.RequestTimelineMiddleware(app)(request, None, send))
+    assert seen[0] is response
+    assert next(row for row in events if row["stage"] == "http_request")["http_request_id"]
+    assert all("client_attempt_id" not in row for row in events)
+
+
 def test_first_http_request_is_inside_its_real_recorder_lifecycle(
     observer, monkeypatch, tmp_path
 ):
@@ -212,10 +232,16 @@ def test_first_http_request_is_inside_its_real_recorder_lifecycle(
         pass
 
     middleware = module.RequestTimelineMiddleware(app)
-    asyncio.run(middleware(scope(), None, send))
+    attempt = b"0123456789abcdef" * 2
+    request = {**scope(), "headers": [(b"X-Qwen-Timing-Id", attempt), (b"authorization", b"private")]}
+    asyncio.run(middleware(request, None, send))
     recorder = records[0]
     start = next(row for row in recorder.pending if row["stage"] == "http_request")
     assert start["start_ns"] >= recorder.started_ns
+    assert start["client_attempt_id"] == module._hash(attempt.decode("ascii"))
+    assert attempt.decode("ascii") not in json.dumps(list(recorder.pending))
+    assert "private" not in json.dumps(list(recorder.pending))
+    assert all("client_attempt_id" not in row for row in recorder.pending if row is not start)
     stages = [row["stage"] for row in recorder.pending]
     assert stages.index("api_recorder_started") < stages.index("http_request")
     recorder.close()
