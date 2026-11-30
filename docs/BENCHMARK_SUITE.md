@@ -376,3 +376,86 @@ and a fresh output file. Use `--prefix-tokens`, `--cache-repeat`, and the
 isolated worker's `--cache-abi` to compare a fresh synthetic chat and its
 immediate repeat. Confirm that the cache hit counts differ before comparing
 acceptance.
+
+### Sampled native selector fine-tuning
+
+Use `dflash_selector_worker.Worker` on the isolated acceptance worker with an
+owner-only writable directory mounted at `/acceptance-state`. Load the usual
+R80 head with `QWEN_BENCH_DRAFT_HEAD=r80`. Install the selector worker and
+capture modules alongside the acceptance worker before startup. The capture
+matches the native intermediate scores to the verifier's actual proposal
+distribution before saving a reached row and its post-filter target
+probabilities.
+
+```bash
+python experiments/radiance-public/benchmark_dflash_selector.py capture \
+  --output /path/to/mounted-directory/captures.json
+python experiments/radiance-public/train_dflash_selector_projection.py \
+  /path/to/mounted-directory/captures.json \
+  --output /path/to/mounted-directory/selector-projection.safetensors \
+  --report /path/to/mounted-directory/training.json
+python experiments/radiance-public/benchmark_dflash_selector.py evaluate \
+  --artifact /path/to/mounted-directory/selector-projection.safetensors \
+  --output /path/to/mounted-directory/heldout.jsonl
+```
+
+The trainer updates the native hidden projection while freezing the selector's
+codebooks and the draft backbone. Supply `--w4-checkpoint` with the pinned draft
+checkpoint when serving packs the projection to W4. The worker requires that
+repacking the baseline reproduces the loaded buffers byte for byte. Training
+emulates the same W4 quantization and verifies the emulation against the
+captured baseline scores. Separate validation fixtures select the parameter
+subset, objective, learning rate and epoch.
+
+The held-out A/B checks that in-place weight changes reach the compiled sampler
+and that restoring the original projection reproduces scores and output. Use
+`evaluate --long --cache-abi ABI` for long-context and same-arm cache-repeat
+checks. Keep shards and model artifacts in the benchmark directory. The numeric
+reports are sufficient for comparison.
+
+Add `--include-long --cache-abi ABI` when collecting the public source fixtures
+for the full selector trial. On the trainer, use `--full-selector` along with
+`--w4-checkpoint`. This mode learns the projection and the rows of both
+codebooks encountered in training. Its artifact stores the tuned projection
+and only BF16 codebook rows whose values changed. Before applying an artifact,
+the worker checks the original live rows against its recorded digests. It
+restores the original rows and packed projection before running the control.
+
+Long evaluation contains six held-out tasks at each of 60K and 200K. Run paired
+seeds through both arms and alternate their order. The optional
+`--shared-long-prefix` lets the isolated backend reuse the deterministic
+background across prompts at the same depth. Each result includes the cached
+prefix token count reported by the API and times decode after the first token.
+
+### DFlash2 backbone distillation pilot
+
+Use `dflash_backbone_worker.Worker` with the pinned five-layer FP8 DFlash2,
+sampled D7, R80 and its shared BF16 target head. Keep the owner-only writable
+`/acceptance-state` mount. Set `QWEN_BENCH_BACKBONE_CAPTURE=1` for the public
+fixture capture. The worker binds the final MLP activations and residual to
+the same reached draft positions as the target verifier's probabilities.
+It bypasses the cached compiler output for the inner drafter during capture
+so the observation hooks can record the actual normalization inputs.
+
+```bash
+python experiments/radiance-public/benchmark_dflash_selector.py --backbone capture \
+  --output /path/to/mounted-directory/captures.json
+python experiments/radiance-public/train_dflash_backbone.py \
+  /path/to/mounted-directory/captures.json \
+  --output /path/to/mounted-directory/backbone.safetensors \
+  --report /path/to/mounted-directory/backbone-training.json
+```
+
+The CPU fit needs PyTorch and safetensors. It updates the final drafter layer's
+BF16 post-MLP convolution taps using a fixed-shortlist replay anchored to the
+captured logits. It writes a candidate only when the serialized weights improve
+target probability overlap on independent validation fixtures.
+
+Restart the isolated worker with `QWEN_BENCH_BACKBONE_CAPTURE=0` for timing. Run
+`benchmark_dflash_selector.py --backbone evaluate --artifact PATH --output PATH`
+on held-out fixtures, and repeat with `--long --cache-abi ABI
+--shared-long-prefix` for the paired 60K and 200K runs. The live drafter selects
+its own candidates. The switch check verifies the first target verifier row and
+reproduction of the baseline scores and output after restoring the original
+taps. Require reproducible decode throughput gains and target correctness
+before considering deployment at the full serving context.
