@@ -135,6 +135,14 @@ FIFTEENTH_SWEEP = {
     "probpass_v64_pf2": (BASE_OPT & ~3072) | 1024,
     "probpass_v128_pf2": (BASE_OPT & ~3072) | 1024,
 }
+SIXTEENTH_SWEEP = {
+    "control": BASE_OPT,
+    "pf2": (BASE_OPT & ~3072) | 1024,
+    "next_k2": BASE_OPT,
+    "next_k4": BASE_OPT,
+    "next_k1_pf2": (BASE_OPT & ~3072) | 1024,
+    "next_k2_pf2": (BASE_OPT & ~3072) | 1024,
+}
 PRODUCTION_FP8_PREFETCH_SWEEP = 17
 PREFETCH_ONLY = {
     "control": BASE_OPT,
@@ -409,6 +417,53 @@ def prefetch_raw_key_fragments(source, depth):
             }}
 """
     return source[:start] + replacement + source[end:]
+
+
+def prefetch_next_key_fragments(source, count):
+    """Overlap the next tile's raw FP8 reads with this tile's softmax and PV."""
+    if count not in (1, 2, 4):
+        raise ValueError("unsupported lookahead fragment count")
+
+    def replace(old, new):
+        nonlocal source
+        if source.count(old) != 1:
+            raise ValueError(f"attention lookahead anchor changed: {old}")
+        source = source.replace(old, new, 1)
+
+    initial = "    if (GPREV) fetchV(t_lo * TILE, blk);"
+    replace(
+        initial,
+        f"""{initial}
+    constexpr int EARLY_K_FRAGMENTS = {count};
+    constexpr bool EARLY_K_SHAPE = !KVP && !KLDS && CTG && BTS && TILE == 16 && BS == 16;
+    const bool early_k = EARLY_K_SHAPE && first_ctx >= 16384;
+    uint2 next_k[EARLY_K_FRAGMENTS];""",
+    )
+    replace(
+        """                        const uint2 raw = CTG ? *(const uint2*)(kp + 8 * h)
+                                              : make_uint2(*(const uint32_t*)(kp + 4 * h),
+                                                           *(const uint32_t*)(kp + 8 + 4 * h));""",
+        """                        const uint2 raw = early_k && ti != t_lo && t < EARLY_K_FRAGMENTS
+                            ? next_k[t]
+                            : (CTG ? *(const uint2*)(kp + 8 * h)
+                                   : make_uint2(*(const uint32_t*)(kp + 4 * h),
+                                                *(const uint32_t*)(kp + 8 + 4 * h)));""",
+    )
+    replace(
+        "            float sc[8];",
+        """            if (early_k && ti + 1 < t_hi) {
+                const int next_key = min(k0 + TILE + c, ctx - 1);
+                const size_t next_offset = (size_t)blkn[0] * a.kv_block_stride
+                    + (size_t)kvh * a.kv_head_stride + (next_key % BS) * (2 * HEAD_DIM);
+                const uint8_t* next_row = (const uint8_t*)a.kv + next_offset;
+                #pragma unroll
+                for (int j = 0; j < EARLY_K_FRAGMENTS; ++j)
+                    next_k[j] = *(const uint2*)(next_row + j * 16 + 8 * h);
+                if (SGB) sched_barrier();
+            }
+            float sc[8];""",
+    )
+    return source
 
 
 def reorder_attention_grid(source):
@@ -1001,7 +1056,7 @@ def digest(path):
 
 
 def reference_files(args):
-    if args.sweep != PRODUCTION_FP8_PREFETCH_SWEEP:
+    if args.sweep not in (16, PRODUCTION_FP8_PREFETCH_SWEEP):
         return args.source / "shared.hip", args.source / "candidate.so"
 
     from attention_runtime_splits import PARENT_BINARY, PARENT_SOURCE
@@ -1010,20 +1065,34 @@ def reference_files(args):
 
     receipt = json.loads((args.source / "build.json").read_bytes())
     authenticate(receipt)
-    source = args.source / "shared.hip"
-    binary = args.source / "candidate.so"
+    if args.sweep == PRODUCTION_FP8_PREFETCH_SWEEP:
+        source = args.source / "shared.hip"
+        binary = args.source / "candidate.so"
+        if (
+            receipt.get("kernel_abi") != "coherence-attention-precision-v1"
+            or receipt["files"]["shared.hip"] != PARENT_SOURCE
+            or receipt["files"]["candidate.so"] != PARENT_BINARY
+            or digest(source) != PARENT_SOURCE
+            or digest(binary) != PARENT_BINARY
+            or any(
+                digest(args.source / name) != receipt["files"][name]
+                for name in ("r4d.h", "r4d_common.h", "r4d_dt16.h")
+            )
+        ):
+            raise ValueError("unexpected live shared attention reference")
+        return source, binary
+
+    source = args.source / "runtime-splits.hip"
+    binary = args.source / "runtime-splits.so"
     if (
-        receipt.get("kernel_abi") != "coherence-attention-precision-v1"
-        or receipt["files"]["shared.hip"] != PARENT_SOURCE
-        or receipt["files"]["candidate.so"] != PARENT_BINARY
-        or digest(source) != PARENT_SOURCE
-        or digest(binary) != PARENT_BINARY
-        or any(
-            digest(args.source / name) != receipt["files"][name]
-            for name in ("r4d.h", "r4d_common.h", "r4d_dt16.h")
-        )
+        receipt["variant"] != "shifts"
+        or receipt.get("fp8_prefetch", 4) != 4
+        or receipt["parent_source"] != PARENT_SOURCE
+        or receipt["parent_binary"] != PARENT_BINARY
+        or receipt["source"] != digest(source)
+        or receipt["binary"] != digest(binary)
     ):
-        raise ValueError("unexpected live shared attention reference")
+        raise ValueError("unexpected November attention reference")
     return source, binary
 
 
@@ -1063,6 +1132,7 @@ def build(args):
         13: THIRTEENTH_SWEEP,
         14: FOURTEENTH_SWEEP,
         15: FIFTEENTH_SWEEP,
+        16: SIXTEENTH_SWEEP,
         PRODUCTION_FP8_PREFETCH_SWEEP: PREFETCH_ONLY,
     }[args.sweep]
     for name, options in variants.items():
@@ -1125,6 +1195,9 @@ def build(args):
             candidate = separate_probability_pass(
                 candidate, int(re.search(r"_v(\d+)", name).group(1))
             )
+        if name.startswith("next_k"):
+            fragment_count = int(name.removeprefix("next_k").partition("_")[0])
+            candidate = prefetch_next_key_fragments(candidate, fragment_count)
         path.write_text(candidate)
         binary = args.build / (name + ".so")
         command = [
@@ -1198,7 +1271,12 @@ def probe(args):
         (args.output / "result.json").write_text(json.dumps(report, indent=2) + "\n")
 
     try:
-        for context in (1024, 60000, 200000):
+        contexts = (
+            (1024, 16376, 60000, 200000, 327384)
+            if args.sweep == 16
+            else (1024, 60000, 200000)
+        )
+        for context in contexts:
             admitted_context = context + 8 + 512 + args.samples
             blocks = (admitted_context + 15) // 16
             # Random finite FP8 values; allocate directly as bytes, avoiding a
@@ -1275,9 +1353,10 @@ def probe(args):
             }
             for sample in range(args.samples):
                 # Visit every page offset and cross a 512-token split boundary.
-                lengths.fill_(
-                    context + 8 + (sample if sample < 16 else 512 + sample - 16)
-                )
+                offset = sample if sample < 16 else 512 + sample - 16
+                if args.sweep == 16 and 16 <= sample < 32:
+                    offset = (512 - (context + 8) % 512) + sample - 24
+                lengths.fill_(context + 8 + offset)
                 query.normal_(std=(0.25, 1.0, 4.0, 12.0)[sample % 4])
                 if args.sweep in (10, 11) and sample % 3 == 0:
                     # Force mixed fallback/fast waves, including underflow and
@@ -1402,7 +1481,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--sweep",
         type=int,
-        choices=(*range(1, 16), PRODUCTION_FP8_PREFETCH_SWEEP),
+        choices=tuple(range(1, PRODUCTION_FP8_PREFETCH_SWEEP + 1)),
         default=1,
         help="sweep 17 changes only FP8 KV prefetch on the pinned serving source",
     )

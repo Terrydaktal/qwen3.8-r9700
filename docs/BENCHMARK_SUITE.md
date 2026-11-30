@@ -324,3 +324,24 @@ positions at 60K, 64 exact M8 positions at 200K, and six passing stop/replay
 cases. Paired decode throughput was flat at 60K and 0.81% higher at 200K. See the
 [deployment receipt](../benchmarks/results/attention-prefetch-two-deployment-20261129.json)
 for the exact scope and serving identities.
+
+### Two-fragment FP8 attention prefetch
+
+The selected follow-up candidate uses `--variant shifts --fp8-prefetch 2` on
+`attention_runtime_splits.py`. Assemble it with `amend_retained_numerics.py`
+using the same base, wide-norm build and operator receipts as above. The
+published November control uses four-fragment prefetch.
+
+| Context in tokens | Four fragments, ms per layer | Two fragments, ms per layer |
+| ---: | ---: | ---: |
+| 60,000 | 0.29693 | 0.28751 |
+| 200,000 | 0.95039 | 0.92269 |
+| 327,384 | 1.56180 | 1.51555 |
+
+The R9700 operator sweep matched all BF16 output bytes and FP32 split partials
+on 1,600 sampled rows. The prefetch-two runtime contains the same FP8 device
+functions as the measured operator. Its sealed worker differs from the measured
+November worker only in the attention adapter, binary and build receipt.
+Use the isolated 320-position confirmations and stop/replay checks above for
+whole-model qualification, followed by paired coding controls on the same
+fixtures. These timings measure the attention operator.

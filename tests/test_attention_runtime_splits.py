@@ -23,6 +23,39 @@ def test_tampered_source_is_rejected(monkeypatch):
         kernel.source_for_candidate(PARENT)
 
 
+def test_two_fragment_prefetch_only_changes_fp8_launch_options(monkeypatch):
+    monkeypatch.syspath_prepend(str(ROOT))
+    import attention_runtime_splits as kernel
+
+    options = "(3430971 & ~32 & ~8)"
+    raw = PARENT + f"decode<4,16,256,6,16,KVP,{options}>;\n".encode()
+    monkeypatch.setattr(kernel, "PARENT_SOURCE", hashlib.sha256(raw).hexdigest())
+    default = kernel.optimized_source(raw, "shifts")
+    assert default == kernel.optimized_source(raw, "shifts", fp8_prefetch=4)
+    two = kernel.optimized_source(raw, "shifts", fp8_prefetch=2)
+    assert two == default.replace(
+        options, f"(KVP ? {options} : (({options} & ~O_PF8) | O_PF2))"
+    )
+
+
+@pytest.mark.parametrize(
+    "variant, fragments, error",
+    [
+        ("combined", 2, "requires the shifts variant"),
+        ("separate", 2, "requires the shifts variant"),
+        ("shifts", 8, "two or four fragments"),
+    ],
+)
+def test_unqualified_prefetch_configuration_is_rejected(
+    monkeypatch, variant, fragments, error
+):
+    monkeypatch.syspath_prepend(str(ROOT))
+    import attention_runtime_splits as kernel
+
+    with pytest.raises(ValueError, match=error):
+        kernel.optimized_source(PARENT, variant, fp8_prefetch=fragments)
+
+
 @pytest.mark.parametrize("variant", ["combined", "shifts"])
 def test_generated_schedule_preserves_native_tiles_at_every_short_prefix(
     tmp_path, monkeypatch, variant

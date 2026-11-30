@@ -83,7 +83,11 @@ def source_for_candidate(raw):
     return text
 
 
-def optimized_source(raw, variant):
+def optimized_source(raw, variant, *, fp8_prefetch=4):
+    if fp8_prefetch not in (2, 4):
+        raise ValueError("FP8 prefetch group must contain two or four fragments")
+    if fp8_prefetch == 2 and variant != "shifts":
+        raise ValueError("two-fragment FP8 prefetch requires the shifts variant")
     source = source_for_candidate(raw)
     if variant == "combined":
         return source
@@ -122,6 +126,13 @@ def optimized_source(raw, variant):
     if "coherence_query_splits" in source:
         raise ValueError("incomplete arithmetic substitution")
     if variant == "shifts":
+        if fp8_prefetch == 2:
+            options = "(3430971 & ~32 & ~8)"
+            if source.count(options) != 1:
+                raise ValueError("unexpected shared attention options")
+            source = source.replace(
+                options, f"(KVP ? {options} : (({options} & ~O_PF8) | O_PF2))"
+            )
         return source
 
     parent = raw.decode()
@@ -146,7 +157,7 @@ def optimized_source(raw, variant):
     return source[:first] + launch + source[first:]
 
 
-def build(stock, out, variant="combined"):
+def build(stock, out, variant="combined", *, fp8_prefetch=4):
     parent = json.loads((stock / "build.json").read_bytes())
     authenticate(parent)
     if (
@@ -154,13 +165,16 @@ def build(stock, out, variant="combined"):
         or parent["files"]["candidate.so"] != PARENT_BINARY
     ):
         raise ValueError("unqualified shared target precision build")
+    generated = optimized_source(
+        (stock / "shared.hip").read_bytes(), variant, fp8_prefetch=fp8_prefetch
+    )
     out.mkdir(mode=0o700)
     for name in ("r4d.h", "r4d_common.h", "r4d_dt16.h"):
         if sha(stock / name) != parent["files"][name]:
             raise ValueError("parent header changed")
         shutil.copyfile(stock / name, out / name)
     source, binary = out / "runtime-splits.hip", out / "runtime-splits.so"
-    source.write_text(optimized_source((stock / "shared.hip").read_bytes(), variant))
+    source.write_text(generated)
     subprocess.run(
         [
             "/opt/rocm/bin/hipcc",
@@ -182,6 +196,7 @@ def build(stock, out, variant="combined"):
             "parent_source": PARENT_SOURCE,
             "parent_binary": PARENT_BINARY,
             "variant": variant,
+            "fp8_prefetch": fp8_prefetch,
             "generator": sha(Path(__file__)),
             "source": sha(source),
             "binary": sha(binary),
@@ -217,5 +232,22 @@ if __name__ == "__main__":
     parser.add_argument(
         "--variant", choices=("combined", "shifts", "separate"), default="combined"
     )
+    parser.add_argument(
+        "--fp8-prefetch",
+        type=int,
+        choices=(2, 4),
+        default=4,
+        help="key fragments per group for FP8 KV (2 requires --variant shifts)",
+    )
     options = parser.parse_args()
-    print(json.dumps(build(options.stock, options.output, options.variant)), flush=True)
+    print(
+        json.dumps(
+            build(
+                options.stock,
+                options.output,
+                options.variant,
+                fp8_prefetch=options.fp8_prefetch,
+            )
+        ),
+        flush=True,
+    )
