@@ -68,11 +68,13 @@ def _walk(
         )
 
 
-def install(runner, *, per_position=False, fresh_round_rng=False):
+def install(runner, *, per_position=False, fresh_round_rng=False, speculator_type=None):
     from vllm.v1.worker.gpu.spec_decode.dflash2.speculator import DFlash2Speculator
 
+    if speculator_type is None:
+        speculator_type = DFlash2Speculator
     spec = runner.speculator
-    if type(spec) is not DFlash2Speculator or spec.draft_logits is None:
+    if type(spec) is not speculator_type or spec.draft_logits is None:
         raise ValueError("proposal calibration requires probabilistic DFlash2")
     setting = torch.zeros(
         spec.num_speculative_steps if per_position else 1,

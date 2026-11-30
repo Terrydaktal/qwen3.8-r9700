@@ -58,7 +58,7 @@ def before_load(worker):
     }
 
 
-def after_load(worker):
+def after_load(worker, *, speculator_type=None, prompt_lookup=True):
     """Install all retained operator dispatchers after release hooks and before graph capture."""
     from gdn_prefill_direct import install_projection, install_scan
     from mxfp4_prefill_tiles import install as install_tiles
@@ -94,9 +94,13 @@ def after_load(worker):
         from dflash_prompt_lookup import install as install_lookup
         from dflash_proposal_temperature import install as install_temperature
 
-        worker._fourteen_lookup = install_lookup(
-            runner, skip_draft=True, streak_only=True
-        )
+        if prompt_lookup:
+            worker._fourteen_lookup = install_lookup(
+                runner,
+                skip_draft=True,
+                streak_only=True,
+                speculator_type=speculator_type,
+            )
         block_probe = os.environ.get("QWEN_BENCH_BLOCK_VERIFICATION") == "1"
         if block_probe:
             from dflash_block_verification import install as install_block
@@ -107,6 +111,7 @@ def after_load(worker):
             runner,
             per_position=os.environ.get("QWEN_BENCH_PER_POSITION_PROPOSAL") == "1",
             fresh_round_rng=block_probe,
+            speculator_type=speculator_type,
         )
         worker._fourteen_temperature(0.55)
     print(

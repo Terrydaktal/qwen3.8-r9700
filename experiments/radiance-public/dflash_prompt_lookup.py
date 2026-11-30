@@ -28,16 +28,18 @@ def lookup_source(tokens, window, minimum=ENTER):
     return best
 
 
-def install(runner, *, skip_draft=False, streak_only=False):
+def install(runner, *, skip_draft=False, streak_only=False, speculator_type=None):
     """Attach to the pinned, single-stream V2 DFlash2 path before warmup."""
     import dflash_prompt_lookup_kernels as kernels
     import torch
     import triton
     from vllm.v1.worker.gpu.spec_decode.dflash2.speculator import DFlash2Speculator
 
+    if speculator_type is None:
+        speculator_type = DFlash2Speculator
     speculator = runner.speculator
     if (
-        type(speculator) is not DFlash2Speculator
+        type(speculator) is not speculator_type
         or speculator.num_speculative_steps != STEPS
         or runner.vllm_config.parallel_config.tensor_parallel_size != 1
         or getattr(runner, "adaptive_verification", None) is not None

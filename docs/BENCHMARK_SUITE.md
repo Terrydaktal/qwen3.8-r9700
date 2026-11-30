@@ -459,3 +459,46 @@ its own candidates. The switch check verifies the first target verifier row and
 reproduction of the baseline scores and output after restoring the original
 taps. Require reproducible decode throughput gains and target correctness
 before considering deployment at the full serving context.
+
+### Matched DFlash2 and DSpine comparison
+
+The isolated DSpine worker uses Tencent's BF16 checkpoint at
+`260a6c23070ca873ff1a5f33b7119ac3f6a245ee` and the same MXFP4 target, BF16
+shared output head, D7 verification and proposal temperature as the DFlash2
+control. Install `patch_dspine_benchmark.py` into a disposable pinned vLLM
+package for the DSpine arm and use `dspine_benchmark_bindings.Worker` in both
+arms. Keep the per-arm cache roots separate. The BF16 draft requires more VRAM
+than the FP8 DFlash2 control, so both arms use the same reduced KV budget.
+
+`benchmark_dspine.py run` records sampled acceptance, decode throughput and
+a short greedy parity check. Each arm records its loaded model, head sharing
+and verification width. `benchmark_dspine.py summary` pairs the fixture and
+seed measurements and reports whether the greedy token hashes match. Use
+`--depths 0 60000 200000` and `--cache-abi` to include long-context runs.
+
+Launch the DSpine worker with `num_speculative_tokens: 15` and use `run
+--arm dspine --steps 15` to measure the full trained draft block. The D15
+worker disables the seven-proposal prompt-lookup kernel. Set
+`QWEN_BENCH_PROMPT_LOOKUP=0` on D7 arms when comparing without this heuristic.
+The summary includes acceptance at each position and the additional accepted
+tokens per round from positions 8 through 15.
+
+Use `dspine_target_verify.Worker` to capture the FULL target graph and record
+device timings for target execution, target-head and rejection sampling, and
+drafting. Use graph capture sizes `[1,2,4,8]` at D7 and `[1,2,4,16]`
+at D15. On the R9700 a 210,000-token D15 lane needs a 9.5 GiB KV budget
+and a larger isolated snapshot tail limit. The timing comparison used 32
+tail blocks for both DSpine workers. M16 uses the stock corrected GDN kernels
+with expanded width guards and the pinned native R4D attention route.
+
+```bash
+python experiments/radiance-public/benchmark_dspine_target.py timing \
+  --endpoint URL --cache-abi ABI --width 16 --scope-id dspine --output timing.json
+python experiments/radiance-public/benchmark_dspine_target.py replay \
+  --endpoint URL --cache-abi ABI --width 16 --scope-id dspine --output replay-m16.json
+python experiments/radiance-public/benchmark_dspine_target.py compare-replays \
+  replay-m8.json replay-m16.json
+```
+
+Collect the M8 reference with `replay --width 8`. The replays force identical
+token histories and compare full-vocabulary target logits at both depths.
