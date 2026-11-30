@@ -345,3 +345,34 @@ November worker only in the attention adapter, binary and build receipt.
 Use the isolated 320-position confirmations and stop/replay checks above for
 whole-model qualification, followed by paired coding controls on the same
 fixtures. These timings measure the attention operator.
+
+### DFlash2 draft acceptance
+
+Use `dflash_acceptance_worker.Worker` on a disposable retained worker with
+sampled DFlash2 and a loopback benchmark endpoint. The qualified scheduler
+reserves two state slots and the benchmark sends one request at a time. Copy
+`dflash_acceptance_worker.py`, `dflash_acceptance_diagnostics.py` and
+`dflash_draft_head_controls.py` into the disposable container's Python package
+directory before invoking the retained bootstrap. Start one process per
+`QWEN_BENCH_DRAFT_HEAD` value (`r80`, `r128`, `r256` or `bf16`). `shadow`
+runs the R80 head with the other three candidate lists scored on the same
+hidden rows. Use regular head modes for timing.
+
+```bash
+python experiments/radiance-public/benchmark_dflash_acceptance.py \
+  --head r80 --diagnostic-samples 128 --output acceptance.jsonl
+python experiments/radiance-public/fit_dflash_acceptance.py acceptance.jsonl
+python experiments/radiance-public/replay_dflash_branch_budget.py acceptance.jsonl
+```
+
+The benchmark records per-position target mass on the shortlist and overlap
+with the conditional draft distribution. It records neural and exact lookup
+proposals separately. The optional bounded capture includes shortlist-ordered
+scores and probabilities from public fixtures. It omits token IDs and text.
+The temperature fitter holds out whole fixtures. The branch replay estimates
+the effect of spending the seventh draft row on one first-position alternate.
+Measure sampled throughput with the capture disabled, using `--fixtures 2`
+and a fresh output file. Use `--prefix-tokens`, `--cache-repeat`, and the
+isolated worker's `--cache-abi` to compare a fresh synthetic chat and its
+immediate repeat. Confirm that the cache hit counts differ before comparing
+acceptance.

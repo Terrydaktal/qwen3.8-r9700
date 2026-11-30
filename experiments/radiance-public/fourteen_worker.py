@@ -20,3 +20,13 @@ class Worker(SpeedMatchedStageWorker, ExtendedContextWorker):
             k: (v.tolist() if hasattr(v, "tolist") else v)
             for k, v in self._fourteen_results.items()
         }
+
+    def qwen_decode_experiment(self, temperatures, block=False):
+        """Change sampling controls between requests on the isolated worker."""
+        block_control = getattr(self, "_fourteen_block_verification", None)
+        if type(block) is not bool or (block and block_control is None):
+            raise ValueError("block verification is unavailable in this worker")
+        self._fourteen_temperature(temperatures)
+        if block_control is not None:
+            block_control(block)
+        return {"temperatures": temperatures, "block": block}

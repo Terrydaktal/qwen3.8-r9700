@@ -41,6 +41,7 @@ class PerformanceWorker(OptimizedWorker):
         if digest(__file__) != experiments.pop("worker"):
             raise ValueError("performance worker changed")
         if experiments.keys() - {
+            "block_verification",
             "cache_buffer_views",
             "gdn_prefill_direct",
             "head_live_rows",
@@ -68,11 +69,20 @@ class PerformanceWorker(OptimizedWorker):
         with self.model_load_context():
             super().load_model(**kwargs)
         self._performance_counters = {}
-        if "proposal_temperature" in experiments:
-            from dflash_proposal_temperature import install
+        block_verification = "block_verification" in experiments
+        if block_verification:
+            from dflash_block_verification import install as install_block
 
-            set_temperature = install(self.model_runner)
-            set_temperature(experiments["proposal_temperature"]["temperature"])
+            self._set_block_verification = install_block(self.model_runner)
+        if block_verification or "proposal_temperature" in experiments:
+            from dflash_proposal_temperature import install as install_temperature
+
+            set_temperature = install_temperature(
+                self.model_runner, fresh_round_rng=block_verification
+            )
+            set_temperature(
+                experiments.get("proposal_temperature", {}).get("temperature", 0.0)
+            )
         if "prompt_lookup" in experiments:
             from dflash_prompt_lookup import install
 
@@ -106,6 +116,9 @@ class PerformanceWorker(OptimizedWorker):
             name: counters.tolist() if hasattr(counters, "tolist") else counters
             for name, counters in self._performance_counters.items()
         }
+
+    def qwen_set_block_verification(self, enabled):
+        return self._set_block_verification(enabled)
 
 
 class HostEmbeddingPerformanceWorker(PerformanceWorker):

@@ -97,7 +97,17 @@ def after_load(worker):
         worker._fourteen_lookup = install_lookup(
             runner, skip_draft=True, streak_only=True
         )
-        worker._fourteen_temperature = install_temperature(runner)
+        block_probe = os.environ.get("QWEN_BENCH_BLOCK_VERIFICATION") == "1"
+        if block_probe:
+            from dflash_block_verification import install as install_block
+
+            worker._fourteen_block_verification = install_block(runner)
+            worker._fourteen_block_verification(False)
+        worker._fourteen_temperature = install_temperature(
+            runner,
+            per_position=os.environ.get("QWEN_BENCH_PER_POSITION_PROPOSAL") == "1",
+            fresh_round_rng=block_probe,
+        )
         worker._fourteen_temperature(0.55)
     print(
         "Retained estimation and qualification binding "

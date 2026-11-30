@@ -20,6 +20,7 @@ MODULES = (
     "dflash_prompt_lookup",
     "dflash_prompt_lookup_kernels",
     "dflash_proposal_temperature",
+    "dflash_block_verification",
     "embedding_readback_candidate",
     "fourteen_retained",
     "fourteen_worker",

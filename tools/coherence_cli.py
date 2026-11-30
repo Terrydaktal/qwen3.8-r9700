@@ -28,6 +28,10 @@ HOST_EMBEDDING = "host_embedding.py"
 PERFORMANCE_WORKER = "performance_runtime_worker.py"
 EXPERIMENT_ROOT = "/coherence-experiments"
 PERFORMANCE_SOURCES = {
+    "block_verification": (
+        "dflash_block_verification.py",
+        "dflash_proposal_temperature.py",
+    ),
     "cache_buffer_views": ("cache_buffer_views.py", "cache_buffer_view_tier.py"),
     "proposal_temperature": ("dflash_proposal_temperature.py",),
     "prompt_lookup": ("dflash_prompt_lookup.py", "dflash_prompt_lookup_kernels.py"),
@@ -70,6 +74,9 @@ OPTIONS
     --experimental-proposal-temperature T
                        Set the DFlash2 proposal temperature for sampled requests.
                        Verification uses the recorded proposal law.
+    --experimental-block-verification
+                       Use block verification for unconstrained sampled DFlash2.
+                       Requires a dedicated, explicit --state directory.
     --experimental-head-live-rows
                        Select and rescore Global-512 candidates only on live rows.
     --experimental-gdn-direct-scan
@@ -323,6 +330,7 @@ def performance_experiments(args):
             "MXFP4 experiments require --experimental-mxfp4-build and --experimental-mxfp4-preprocess"
         )
     for name, enabled, build in (
+        ("block_verification", args.experimental_block_verification, None),
         ("cache_buffer_views", args.experimental_cache_buffer_views, None),
         ("prompt_lookup", args.experimental_prompt_lookup, None),
         ("head_live_rows", args.experimental_head_live_rows, None),
@@ -774,6 +782,7 @@ def main(argv=None):
     parser.add_argument("--experimental-prompt-lookup", action="store_true")
     parser.add_argument("--experimental-prompt-lookup-skip-draft", action="store_true")
     parser.add_argument("--experimental-proposal-temperature", type=float)
+    parser.add_argument("--experimental-block-verification", action="store_true")
     parser.add_argument("--experimental-head-live-rows", action="store_true")
     parser.add_argument("--experimental-gdn-direct-scan", action="store_true")
     parser.add_argument("--experimental-gdn-direct-projection", action="store_true")
