@@ -23,11 +23,12 @@ def test_preserved_launcher_keeps_model_settings_and_isolates_cache(monkeypatch,
     assert "MAXLEN=253792 KV_MEM=10000000000 RADIANCE_VERIFY_HEAD=0" in result
     assert "AUTO_R4D=0" in result and old.OLD_R4D in result
     assert old.OLD_R4D_SHA256 in result
-    assert f"/cache/benchmarks/{root.name}/data" in result
+    assert '--arg root_dir "/benchmark-cache/data"' in result
     assert "QWEN_QUALIFICATION_CONTAINER:?" in result
     assert "QWEN_QUALIFICATION_PORT:-18080" in result
     assert "bash ./startup-qwen3.8-27b-mxfp4.sh" in result
     shim = old.runtime_shim(root, "/dev/shm/qwen-private-replay-test")
+    assert f"-v {old.bench.CACHE_ROOT}/benchmarks/{root.name}:/benchmark-cache:rw" in shim
     assert "QWEN_BENCHMARK_LEGACY_METRICS=1" in shim
     assert f"QWEN_RADIANCE_CACHE_ABI={old.OLD_ABI}" in shim
     assert "Refusing an unowned benchmark container" in shim

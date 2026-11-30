@@ -91,9 +91,10 @@ def test_launch_variants_change_only_the_two_selected_runtime_flags():
         )
         == baseline
     )
-    assert '--arg root_dir "/cache/benchmarks/unit/data"' in baseline
-    assert "--kv-cache-memory 10000000000" in baseline
-    assert "--max-model-len 253792" in baseline
+    assert '--arg root_dir "/benchmark-cache/data"' in baseline
+    assert f"-v {bench.CACHE_ROOT}/benchmarks/unit:/benchmark-cache:rw" in baseline
+    assert '--kv-cache-memory "$kv_memory"' in baseline
+    assert '--max-model-len "$context_window"' in baseline
 
 
 def test_comparison_exposes_drift_and_rejects_different_workload(tmp_path):

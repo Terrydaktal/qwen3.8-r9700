@@ -280,14 +280,14 @@ def capture_layers(args):
         marker.unlink(missing_ok=True)
 
 
-def isolate_compiler_cache(launcher, root):
+def isolate_compiler_cache(launcher):
     """Give each experiment fresh compiled code for all three compiler layers."""
     for variable, kind in (("VLLM_CACHE_ROOT", "vllm"),
                            ("TORCHINDUCTOR_CACHE_DIR", "inductor"),
                            ("TRITON_CACHE_DIR", "triton")):
         pattern = rf'(?<=-e ){variable}=(?:"[^"\n]+"|[^\s\\"]+)(?=\s)'
         launcher, count = re.subn(
-            pattern, f"{variable}=/cache/benchmarks/{root.name}/{kind}", launcher
+            pattern, f"{variable}=/benchmark-cache/{kind}", launcher
         )
         if count != 1:
             raise ValueError(f"compiler cache argument is missing or ambiguous: {variable}")
@@ -308,7 +308,7 @@ def prepare(args):
         # These environment switches can affect Python tracing without being
         # part of vLLM's AOT cache key. A fresh namespace makes the actual
         # executed graph independent of previous production compilations.
-        launch = isolate_compiler_cache(launch, root)
+        launch = isolate_compiler_cache(launch)
     overrides = manifest.get("experiment_environment", {})
     if overrides:
         profile = bench.read_json(root / "production-profile.json")

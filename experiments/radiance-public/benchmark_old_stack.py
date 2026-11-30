@@ -40,7 +40,7 @@ def legacy_launcher(original, root):
             'readonly container_name="${QWEN_QUALIFICATION_CONTAINER:?}"'
         ),
         '--arg root_dir "/cache/snapshots/${data_abi}/data"': (
-            f'--arg root_dir "/cache/benchmarks/{root.name}/data"'
+            '--arg root_dir "/benchmark-cache/data"'
         ),
         "\tPORT=8080 \\\n": '\tPORT="${QWEN_QUALIFICATION_PORT:-18080}" \\\n',
         "\tPYTHONHASHSEED=0 \\\n": f'\tPATH={shlex.quote(str(root / "bin"))}:"$PATH" \\\n'
@@ -57,6 +57,7 @@ def legacy_launcher(original, root):
 def runtime_shim(root, private_directory):
     if not re.fullmatch(r"/dev/shm/qwen-private-replay-[a-z0-9_]+", private_directory):
         raise ValueError("expected a private RAM fixture directory")
+    cache = bench.CACHE_ROOT / "benchmarks" / root.name
     # This shim is on PATH only inside the experimental launcher's environment.
     # The untouched old startup script therefore keeps its normal podman code path.
     return f"""#!/usr/bin/env bash
@@ -72,6 +73,7 @@ if [[ ${{1:-}} == run ]]; then
     ((owned == 1)) || {{ printf 'Refusing an unowned benchmark container\\n' >&2; exit 64; }}
     exec /usr/bin/podman run \\
         -v {shlex.quote(str(root))}:/benchmark:rw \\
+        -v {shlex.quote(str(cache))}:/benchmark-cache:rw \\
         -v {shlex.quote(private_directory)}:/private-fixtures:ro \\
         -e QWEN_BENCHMARK_PRIVATE_FIXTURES=/private-fixtures \\
         -e QWEN_BENCHMARK_LEGACY_METRICS=1 \\

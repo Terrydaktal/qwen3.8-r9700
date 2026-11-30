@@ -87,9 +87,9 @@ def test_compiler_cache_isolation_handles_legacy_and_runtime_bound_paths():
                      ("TRITON_CACHE_DIR", "triton")]
         original = " ".join(f"-e {key}={base}/{kind}{quote}" for key, kind in variables)
         original += " -e AITER_ROOT_DIR=/cache/shared/aiter "
-        isolated = module.isolate_compiler_cache(original, Path("/tmp/qwen-runtime-ab-example"))
+        isolated = module.isolate_compiler_cache(original)
         for key, kind in variables:
-            assert f"-e {key}=/cache/benchmarks/qwen-runtime-ab-example/{kind} " in isolated
+            assert f"-e {key}=/benchmark-cache/{kind} " in isolated
         assert "-e AITER_ROOT_DIR=/cache/shared/aiter " in isolated
 
 
@@ -97,10 +97,7 @@ def test_compiler_cache_isolation_rejects_ambiguous_environment():
     import pytest
 
     with pytest.raises(ValueError, match="missing or ambiguous"):
-        module.isolate_compiler_cache(
-            "-e VLLM_CACHE_ROOT=/cache/one -e VLLM_CACHE_ROOT=/cache/two ",
-            Path("/tmp/qwen-runtime-ab-example"),
-        )
+        module.isolate_compiler_cache("-e VLLM_CACHE_ROOT=/cache/one -e VLLM_CACHE_ROOT=/cache/two ")
 
 
 def test_replay_scoring_rejects_stale_output_even_if_a_legacy_copy_matches(tmp_path):

@@ -559,15 +559,17 @@ def make_launcher(original, root, variant, cache_relative, flags=None):
     # The source uses one leading tab; keep matching independent of indentation.
     old = '--arg root_dir "/cache/snapshots/${data_abi}/data"'
     assert text.count(old) == 1
-    text = text.replace(old, f'--arg root_dir "/cache/{cache_relative}/data"')
+    text = text.replace(old, '--arg root_dir "/benchmark-cache/data"')
     anchor = '\t-e QWEN_RADIANCE_CACHE_ABI="$data_abi" \\\n'
     assert text.count(anchor) == 1
     settings = FLAGS[variant] if flags is None else flags
     flags = "".join(f"\t-e {name}={value} \\\n" for name, value in settings.items())
-    text = text.replace(
-        anchor, anchor + flags + f"\t-v {shlex.quote(str(root))}:/benchmark:rw \\\n"
+    cache_mount = shlex.quote(str(CACHE_ROOT / cache_relative))
+    mounts = (
+        f"\t-v {shlex.quote(str(root))}:/benchmark:rw \\\n"
+        f"\t-v {cache_mount}:/benchmark-cache:rw \\\n"
     )
-    return text
+    return text.replace(anchor, anchor + flags + mounts)
 
 
 def run(args):

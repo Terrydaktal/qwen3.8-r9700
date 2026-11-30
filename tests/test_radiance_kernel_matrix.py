@@ -35,7 +35,8 @@ def test_all_eight_combinations_and_separate_prefill_attention_override(matrix, 
     assert "-e R4D_ATTN_FP8=0 " not in generated
     assert str(tmp_path / "profile-K111.json") in generated
     assert "GPU_MAX_HW_QUEUES" not in generated and "HSA_ENABLE_MWAITX" not in generated
-    assert '--arg root_dir "/cache/benchmarks/' in generated
+    assert '--arg root_dir "/benchmark-cache/data"' in generated
+    assert f"-v {matrix.bench.CACHE_ROOT}/benchmarks/{tmp_path.name}:/benchmark-cache:rw" in generated
     assert "--compilation-config" not in generated
     checked = subprocess.run(["bash", "-n"], input=generated, text=True, capture_output=True)
     assert checked.returncode == 0, checked.stderr
