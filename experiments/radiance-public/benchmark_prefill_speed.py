@@ -1,4 +1,4 @@
-"""Paired cold-prefill timing on one frozen synthetic history.
+"""Time cold prefill or extensions of a GPU-resident synthetic history.
 
 Run inside the isolated diagnostic server container. Normal compilation,
 arithmetic, offloading and scheduling remain active; no stage profiler runs.
@@ -9,7 +9,9 @@ import argparse
 import asyncio
 import hashlib
 import json
+import math
 import time
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -19,8 +21,110 @@ from qualify_speed_lifecycle import Suite
 from qwen_r9700_lab.diagnostic_contract import seal, write_private
 
 
+def repeat_tokens(seed, count):
+    return (seed * ((count + len(seed) - 1) // len(seed)))[:count]
+
+
+def cached_suffix_phase(path, chat, count):
+    try:
+        phases = json.loads(path.read_text())
+    except (FileNotFoundError, json.JSONDecodeError):
+        return None
+    return next(
+        (
+            row for row in reversed(phases.get("recent", []))
+            if row.get("chat_id") == chat["id"]
+            and row.get("generation") == chat["generation"]
+            and row.get("input_tokens") == count
+        ),
+        None,
+    )
+
+
+async def run_cached_suffixes(suite, args, report, seed, widths):
+    status_prefix = suite.args.status_prefix
+    phases = status_prefix.with_name(status_prefix.name + "-phases.json")
+    if not phases.is_file():
+        raise ValueError("cached suffix timing requires isolated worker phase telemetry")
+    bank = "cached-suffix"
+    for context in args.contexts:
+        for repeat in range(args.repeats):
+            # Rotate the widths so a particular case does not always run with
+            # the smallest prefix or after the same preceding prefill.
+            shift = repeat % len(widths)
+            order = widths[shift:] + widths[:shift]
+            chat = suite.chat(bank, f"{context}/{repeat}")
+            prompt = repeat_tokens(seed, context)
+            job = suite.stream("seed-cache", prompt, 1, chat)
+            await asyncio.wait_for(asyncio.shield(job.task), 1200)
+            initial = await job.result()
+            await suite.absent(chat)
+            initial_details = initial["usage"].get("prompt_tokens_details") or {}
+            if initial_details.get("cached_tokens") != 0:
+                raise AssertionError("new synthetic bank must start without a cached prefix")
+            for width in order:
+                previous_length = len(prompt)
+                prompt = prompt + job.ids + repeat_tokens(seed, width)
+                job = suite.stream(f"append-{width}", prompt, 1, chat)
+                result = await job.result()
+                await suite.absent(chat)
+                usage = result["usage"]
+                cached = (usage.get("prompt_tokens_details") or {}).get("cached_tokens")
+                if (
+                    usage.get("prompt_tokens") != len(prompt)
+                    or type(cached) is not int
+                    or cached <= 0
+                    or not previous_length - 8 <= cached <= previous_length + 1
+                ):
+                    raise AssertionError("extension did not reuse its previous GPU prefix")
+                phase = await suite.wait(
+                    partial(cached_suffix_phase, phases, chat, len(prompt)),
+                    "cached suffix scheduler receipt missing",
+                    timeout=5,
+                )
+                times = phase.get("timings_ms", {})
+                prefill_ms = times.get("prefill")
+                if (
+                    phase.get("cached_tokens") != cached
+                    or any(times.get(name, 0) > 0 for name in ("cache_restore", "gpu_queue", "handover"))
+                    or type(prefill_ms) not in (float, int)
+                    or not math.isfinite(prefill_ms)
+                    or prefill_ms <= 0
+                ):
+                    raise AssertionError("scheduler did not observe an uninterrupted warm prefill")
+                row = {
+                    "base_context": context,
+                    "repeat": repeat,
+                    "appended_suffix_tokens": width,
+                    "prompt_tokens": len(prompt),
+                    "cached_tokens": cached,
+                    "uncached_tokens": len(prompt) - cached,
+                    "backend_prefill_ms": prefill_ms,
+                    "first_data_seconds": job.first - job.started,
+                    "first_output_sha256": result["sha256"],
+                }
+                report["cases"].append(row)
+                checkpoint = args.output.with_name(
+                    args.output.stem + f".step-{len(report['cases']):03d}.json"
+                )
+                write_private(checkpoint, seal(report))
+                print(json.dumps(row), flush=True)
+
+
 async def run(args):
     as_installed = getattr(args, "installed", False)
+    cached_suffixes = getattr(args, "cached_suffixes", None)
+    if cached_suffixes is not None and (
+        not as_installed
+        or not cached_suffixes
+        or not args.contexts
+        or any(width <= 0 for width in cached_suffixes)
+        or len(set(cached_suffixes)) != len(cached_suffixes)
+        or args.repeats <= 0
+        or any(context <= 0 for context in args.contexts)
+        or len(set(args.contexts)) != len(args.contexts)
+    ):
+        raise ValueError("cached suffix timing requires --installed and distinct positive context and suffix sizes")
     if as_installed:
         if args.legacy or getattr(args, "baseline_speed", False):
             raise ValueError("installed timing only measures the active worker")
@@ -38,7 +142,7 @@ async def run(args):
         abi=args.abi,
         run_id=f"prefill-speed-{time.time_ns()}",
         output=args.output,
-        status_prefix=Path("/dev/shm/qwen-prefill-diagnosis"),
+        status_prefix=getattr(args, "status_prefix", Path("/dev/shm/qwen-prefill-diagnosis")),
         observe=False,
         case_group="prefill-speed",
     )
@@ -56,6 +160,17 @@ async def run(args):
     async with httpx.AsyncClient(base_url=args.base_url, timeout=1200) as client:
         suite = Suite(cfg, client)
         suite.sampling = {"temperature": 0, "top_k": 129, "seed": 0, "logprobs": 1}
+        if cached_suffixes is not None:
+            report.update(
+                schema="urn:coherence:cached-suffix-prefill-speed:v1",
+                scope="Unprofiled synthetic GPU-resident prefix plus appended suffix and one first token",
+                suffix_tokens=cached_suffixes,
+                sources=await suite.rpc("qwen_prefill_runtime_info"),
+            )
+            await run_cached_suffixes(suite, args, report, seed, cached_suffixes)
+            report["status"] = "MEASURED"
+            write_private(args.output, seal(report))
+            return
         if as_installed:
             # Snapshot the installed dispatch once; reloading/reinstalling a
             # prefill probe can replace the very kernels being measured.
@@ -75,7 +190,7 @@ async def run(args):
         await warm.result()
         await suite.absent(warm.chat)
         for context in args.contexts:
-            prompt = (seed * ((context + len(seed) - 1) // len(seed)))[:context]
+            prompt = repeat_tokens(seed, context)
             # Counterbalance clock/temperature/order effects. Each new generation
             # supersedes the last bank, avoiding unrelated-chat RAM handovers.
             for repeat in range(args.repeats):
@@ -180,6 +295,11 @@ if __name__ == "__main__":
         parser.add_argument("--" + name, type=Path, required=name in {"fixture", "output"})
     parser.add_argument("--contexts", type=int, nargs="+", default=[60000, 200000])
     parser.add_argument("--repeats", type=int, default=2)
+    parser.add_argument(
+        "--cached-suffixes", type=int, nargs="+", metavar="TOKENS",
+        help="With --installed, time suffixes appended to a GPU-resident prefix (for example 32 128 512 2048)",
+    )
+    parser.add_argument("--status-prefix", type=Path, default=Path("/dev/shm/qwen-prefill-diagnosis"))
     parser.add_argument(
         "--installed", action="store_true",
         help="Time the current worker with its existing dispatch in --candidate-only mode",

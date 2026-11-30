@@ -146,6 +146,7 @@ def _render_in_executor(
     tokenizer.apply_chat_template = apply_spy
     token = timeline._request.set(state)
     try:
+        render_started = time.perf_counter()
         timeline.prefix_render_params(conversation, kwargs)
         callback_present = callable(kwargs.get("_coherence_token_template"))
         encode_callback_present = callable(kwargs.get("_coherence_token_encode"))
@@ -218,6 +219,7 @@ def _render_in_executor(
 
         with ThreadPoolExecutor(max_workers=1) as executor:
             no_context, removed, rendered_ids = executor.submit(worker).result(timeout=60)
+        render_ms = (time.perf_counter() - render_started) * 1000
         values = {
             "renderer_thread_has_no_request_context": no_context,
             "request_bound_template_callback_passed": callback_present,
@@ -240,6 +242,7 @@ def _render_in_executor(
             "encode_input_characters": sum(row["characters"] for row in encode_calls),
             "full_prompt_tokenization_calls": len(tokenizing_calls),
             "continuation_reason": state.get("token_continuation_reason", "unknown"),
+            "render_ms": render_ms,
         }
     finally:
         timeline._request.reset(token)
@@ -740,7 +743,9 @@ def qualify_tool_roundtrip(
         render_options=None,
     ):
         state, request = _state(), _request(request_messages)
+        started = time.perf_counter()
         runtime.begin(state, request, tokenizer, configuration or config)
+        begin_ms = (time.perf_counter() - started) * 1000
         ids, work[label] = _render_in_executor(
             timeline,
             state,
@@ -757,9 +762,15 @@ def qualify_tool_roundtrip(
         )
         inputs = _inputs(request, ids)
         before = copy.deepcopy(inputs)
+        started = time.perf_counter()
         admitted = runtime.rendered(state, Serving(), inputs)
         actual = admitted[0]["prompt_token_ids"]
         runtime.input_processor(state, actual)
+        # The qualification interval also includes oracle decoding, deep copies
+        # and equality assertions. Keep those outside the serving measurement.
+        timings[f"{label}_serving_callbacks_ms"] = (
+            begin_ms + work[label]["render_ms"] + (time.perf_counter() - started) * 1000
+        )
         checks[f"{label}_preserves_original_input_metadata"] = (
             inputs == before and admitted[0]["arrival_time"] == before[0]["arrival_time"]
         )

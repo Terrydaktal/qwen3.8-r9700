@@ -3,6 +3,8 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 
 def test_installed_prefill_timing_preserves_dispatch(tmp_path, monkeypatch):
     monkeypatch.syspath_prepend(str(Path(__file__).parents[1] / "experiments/radiance-public"))
@@ -65,6 +67,81 @@ def test_installed_prefill_timing_preserves_dispatch(tmp_path, monkeypatch):
     assert calls == ["qwen_prefill_runtime_info"]
     assert report["status"] == "MEASURED" and report["as_installed"]
     assert [row["installed"] for row in report["cases"]] == [{"candidate": "existing operator"}] * 2
+
+
+@pytest.mark.parametrize("handover", [False, True])
+def test_cached_suffix_timing_requires_gpu_resident_prefix(tmp_path, monkeypatch, handover):
+    monkeypatch.syspath_prepend(str(Path(__file__).parents[1] / "experiments/radiance-public"))
+    import benchmark_prefill_speed as bench
+
+    status_prefix = tmp_path / "worker"
+    phases = tmp_path / "worker-phases.json"
+    phases.write_text("{}")
+    requests = {}
+
+    class Suite:
+        def __init__(self, cfg, client):
+            self.args = cfg
+
+        async def rpc(self, name):
+            assert name == "qwen_prefill_runtime_info"
+            return {"operator": "installed"}
+
+        def chat(self, bank, generation):
+            return {"id": bank, "generation": generation}
+
+        async def absent(self, chat):
+            pass
+
+        async def wait(self, predicate, label, timeout):
+            assert predicate(), label
+            return predicate()
+
+        def stream(self, label, prompt, count, chat):
+            old = requests.get(chat["generation"], [])
+            if old:
+                assert prompt[:len(old) + 1] == [*old, 123]
+            requests[chat["generation"]] = prompt
+            assert count == 1
+
+            async def finish():
+                cached = len(old)
+                phases.write_text(json.dumps({"recent": [{
+                    "chat_id": chat["id"], "generation": chat["generation"],
+                    "input_tokens": len(prompt), "cached_tokens": cached,
+                    "timings_ms": {"prefill": 42, **({"handover": 1} if handover else {})},
+                }]}))
+                return {
+                    "sha256": "digest",
+                    "usage": {"prompt_tokens": len(prompt), "prompt_tokens_details": {"cached_tokens": cached}},
+                }
+
+            task = asyncio.create_task(finish())
+            return SimpleNamespace(task=task, result=lambda: task, ids=[123], first=2, started=1)
+
+    monkeypatch.setattr(bench, "Suite", Suite)
+    fixture = tmp_path / "fixture.json"
+    fixture.write_text(json.dumps({"synthetic": True, "prefix": [1, 2, 3]}))
+    output = tmp_path / "result.json"
+    args = SimpleNamespace(
+        fixture=fixture, output=output, installed=True, candidate_only=False, legacy=False,
+        base_url="http://127.0.0.1:1", abi="synthetic", repeats=2, contexts=[256],
+        cached_suffixes=[32, 128], status_prefix=status_prefix,
+    )
+    if handover:
+        with pytest.raises(AssertionError, match="uninterrupted warm prefill"):
+            asyncio.run(bench.run(args))
+        assert not output.exists()
+        return
+
+    asyncio.run(bench.run(args))
+    report = json.loads(output.read_text())
+    assert report["status"] == "MEASURED"
+    assert report["schema"] == "urn:coherence:cached-suffix-prefill-speed:v1"
+    assert [row["appended_suffix_tokens"] for row in report["cases"]] == [32, 128, 128, 32]
+    assert [row["cached_tokens"] for row in report["cases"]] == [256, 289, 256, 385]
+    assert [row["uncached_tokens"] for row in report["cases"]] == [33, 129, 129, 33]
+    assert all(row["backend_prefill_ms"] == 42 for row in report["cases"])
 
 
 def test_installed_prefill_comparison_keeps_hooks_and_rejects_warm_control(tmp_path, monkeypatch):
