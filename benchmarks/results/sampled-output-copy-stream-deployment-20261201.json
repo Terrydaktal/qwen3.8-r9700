@@ -1,0 +1,162 @@
+{
+  "schema": "urn:coherence:sampled-output-copy-stream-deployment:v1",
+  "status": "PASS_FOR_DECLARED_SCOPE",
+  "scope": "R9700 extended-context DFlash serving. The sampled-output copy uses the main GPU stream and vLLM completes its existing event before the CPU consumes the output.",
+  "observed_at": 1796135421.4440913,
+  "health_status": 200,
+  "smoke_status": "PASS",
+  "smoke": [
+    {
+      "stage": "seed",
+      "status": 200,
+      "prompt_tokens": 47806,
+      "cached_tokens": 0,
+      "generated_tokens": 96,
+      "prompt_sha256": "2587d3babf458c20b48d4126e6b7f3057949bd247fe9bd04dae065d8fe5f8735",
+      "output_sha256": "c23eb9b837184c0175f753433f9f65ddeafb0e225dd19e8c8c7cb9a87e3f19c3",
+      "timed_decode_rounds": 23,
+      "median_round_ms": 39.586,
+      "rounds_at_least_52_ms": 0,
+      "control_median_round_ms": 39.491,
+      "control_rounds_at_least_52_ms": 0
+    },
+    {
+      "stage": "short",
+      "status": 200,
+      "prompt_tokens": 47929,
+      "cached_tokens": 47902,
+      "generated_tokens": 2583,
+      "prompt_sha256": "98e13971c63e54e554964d588f5b5ccb515fc8f4afc44369c0e7305b48b0824a",
+      "output_sha256": "0e4928e8ad50155c5c17fabc532daeb1a7a78586b03f1f1454c700a3ee7f1367",
+      "timed_decode_rounds": 331,
+      "median_round_ms": 39.625,
+      "rounds_at_least_52_ms": 0,
+      "control_median_round_ms": 39.542,
+      "control_rounds_at_least_52_ms": 3
+    },
+    {
+      "stage": "long",
+      "status": 200,
+      "prompt_tokens": 53543,
+      "cached_tokens": 50512,
+      "generated_tokens": 300,
+      "prompt_sha256": "de19794f5e1b4b0b6fd2c99b3163a1bb9d980fc190604e43f46cbe95611f6350",
+      "output_sha256": "fc62d697e73b38ede6864b7dc23caa6a9532adc29a7ac4bff01e5d1adb303414",
+      "timed_decode_rounds": 52,
+      "median_round_ms": 39.944,
+      "rounds_at_least_52_ms": 0,
+      "control_median_round_ms": 39.848,
+      "control_rounds_at_least_52_ms": 0
+    },
+    {
+      "stage": "short_again",
+      "status": 200,
+      "prompt_tokens": 53870,
+      "cached_tokens": 53843,
+      "generated_tokens": 300,
+      "prompt_sha256": "993e2a2f18226034029c387b2d46cbe1c3a3ef326cb4203440cbb290a6fdeaad",
+      "output_sha256": "4a69febecfab7e96b18fdc67f506db566f15fad07175994822906e419dd34dc5",
+      "timed_decode_rounds": 42,
+      "median_round_ms": 39.9455,
+      "rounds_at_least_52_ms": 0,
+      "control_median_round_ms": 39.846,
+      "control_rounds_at_least_52_ms": 0
+    }
+  ],
+  "smoke_comparison": {
+    "date": "2026-12-01",
+    "fixture": "quick",
+    "matched_control": "Earlier same-day run of the four-stage synthetic fixture using the original output-copy stream.",
+    "matching_prompt_and_output_hashes": 4,
+    "generated_tokens": 3279,
+    "timed_decode_rounds": 448,
+    "rounds_at_least_52_ms": 0,
+    "scope": "The matched control already had fast median rounds on this fixture."
+  },
+  "long_context_replay": {
+    "date": "2026-12-01",
+    "method": "Replay of three synthetic requests in order. Control used an isolated worker with the original output-copy stream. Replay used the production worker with the main-stream copy.",
+    "matching_output_hashes": 3,
+    "generated_tokens": 3112,
+    "stages": [
+      {
+        "stage": 0,
+        "prompt_tokens": 133024,
+        "cached_tokens": 0,
+        "generated_tokens": 1400,
+        "output_sha256": "5ae4691c1e86aa1f9301a198959bcb4a9f8843013661a2e1dcbbd43e48f3c5ba",
+        "timed_decode_rounds_per_run": 243,
+        "control_median_round_ms": 45.297,
+        "serving_median_round_ms": 45.52,
+        "control_rounds_at_least_52_ms": 3,
+        "serving_rounds_at_least_52_ms": 1
+      },
+      {
+        "stage": 1,
+        "prompt_tokens": 134700,
+        "cached_tokens": 134424,
+        "generated_tokens": 1200,
+        "output_sha256": "ca405e21ee62ffdb0477406f3ad77b79fb7d4a4b8ea26306786cd4f16c00937b",
+        "timed_decode_rounds_per_run": 223,
+        "control_median_round_ms": 62.719,
+        "serving_median_round_ms": 45.503,
+        "control_rounds_at_least_52_ms": 223,
+        "serving_rounds_at_least_52_ms": 0
+      },
+      {
+        "stage": 2,
+        "prompt_tokens": 135928,
+        "cached_tokens": 135900,
+        "generated_tokens": 512,
+        "output_sha256": "c26fa5514686afb3a6c830115f1bcfa5f97e3d59ba5cef243a65b5331e2e4803",
+        "timed_decode_rounds_per_run": 80,
+        "control_median_round_ms": 63.3785,
+        "serving_median_round_ms": 45.579,
+        "control_rounds_at_least_52_ms": 80,
+        "serving_rounds_at_least_52_ms": 1
+      }
+    ]
+  },
+  "isolated_stream_comparison": {
+    "date": "2026-12-01",
+    "method": "Same-request stream reversals on the R9700 with the original copy and completion event. Each phase retained 22 full-width rounds after trimming three at each edge.",
+    "metric": "Median round time in milliseconds",
+    "phases": [
+      "original_output_stream",
+      "main_stream",
+      "original_output_stream"
+    ],
+    "medians_ms": [
+      [
+        61.8905,
+        45.474,
+        62.0625
+      ],
+      [
+        63.445,
+        45.635,
+        63.517
+      ]
+    ]
+  },
+  "worker": "speed_candidate_worker.SpeedCandidateWorker",
+  "serving_worker": "extended_context_worker.ExtendedContextWorker",
+  "sampled_output_copy_stream": "main",
+  "runtime_abi": "1f5bdd71c54b168a1eea9efa296c8bd8cea98d9428b6274b99c52478dde2d8ff",
+  "previous_runtime_abi": "30b1e84b91f78e1a30b8ea2f9ec6be92c01433e206ec7f3bfb9b51bf7d07ca69",
+  "data_abi": "c950b8bd7955820b387d91f7d66d10749ce53dec3af78c5dc4c4b8fe751fda1d",
+  "max_model_len": 327952,
+  "image_id": "4adbeb66552ed76b329734ee5e830d79ed22961662b886e5029c9920d1bdb7cf",
+  "qualification_manifest_sha256": "a5e184baafc49d9ebe0cc6cb80f6dc5c4a22030fe23b0cd32cddcdb85eadd102",
+  "installed_source_hashes": {
+    "speed_candidate_worker.py": "5558b139f33bdbae1539f06272be39fd8dee2abf80a3d76fbf1fbb21fcfda3fc",
+    "extended_context_worker.py": "13c950d51e245ca58688da70310ef6f375b160cb26c33f112ccd956ae1e86f73",
+    "qwen_radiance_fair_scheduler.py": "857487270e3b9245834ed2de9d86dbe29bde64a0cdc90805a609454c4dcc303e",
+    "qwen_radiance_response_end.py": "d58e738732a78ce972b15f3de410a8efaf9db247df6c11e90daf6aba98ca6e81",
+    "qwen_radiance_response_offload.py": "4c207e9f875e59683632738a2d2cd13784f0cd391bc1c6df75c84fcdb44c894e",
+    "qwen_radiance_chat_tier.py": "f251d80f8507b05ea9afb7e611b8b9e4dbd58cee2def21d8776ab037c202c3de",
+    "vllm/v1/worker/gpu/async_utils.py": "36bd876f1c2cf648ed9436c66205db39df7bd4f9b0da90f507fed8b3159840c5",
+    "vllm/v1/worker/gpu/model_runner.py": "a1d1c38f94482d3a9d22de39550929f3697c0754c566b8151df107c4f998e751"
+  },
+  "previous_deployment": "benchmarks/results/attention-prefetch-two-deployment-20261129.json"
+}

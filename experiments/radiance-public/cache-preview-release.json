@@ -1,5 +1,6 @@
 {
   "files": {
+    "extended_context_worker.py": "13c950d51e245ca58688da70310ef6f375b160cb26c33f112ccd956ae1e86f73",
     "patch_chat_snapshot.py": "6486d49c6c38cc3b13d5cfa84cd5de75a407e2726fbe87f3e80ae1a10a25d6a0",
     "radiance_cache.py": "6c74fb85098c51056a6bc905ea3628c2a95b4b2b0107fcae30bde35f85a6f5db",
     "radiance_chat_tier.py": "f251d80f8507b05ea9afb7e611b8b9e4dbd58cee2def21d8776ab037c202c3de",

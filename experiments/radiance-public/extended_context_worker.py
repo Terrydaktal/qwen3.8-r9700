@@ -39,15 +39,23 @@ class ExtendedContextWorker(SpeedCandidateWorker):
         with host_embedding_during_load(self):
             super().load_model(**kwargs)
 
-        target = self.model_runner.model
+        runner = self.model_runner
+        if getattr(runner, "main_stream", None) is None or getattr(runner, "output_copy_stream", None) is None:
+            raise RuntimeError("expected the vLLM GPU runner's main and output copy streams")
+        # The R9700 can delay kernel dispatch while another queue waits for
+        # sampled IDs. Keep vLLM's copy and completion event on the producer stream.
+        runner.output_copy_stream = runner.main_stream
+
+        target = runner.model
         if hasattr(target, "get_language_model"):
             target = target.get_language_model()
-        drafter = self.model_runner.speculator.model
+        drafter = runner.speculator.model
         receipt = {
             "window": window,
             "draft_window": draft.draft_model_config.max_model_len,
             "target_rotary_rows": rotary_buffer_rows(target, window + DECODE_ROWS),
             "draft_rotary_rows": rotary_buffer_rows(drafter, window + DECODE_ROWS),
             "prefill_binding": binding,
+            "sampled_output_copy_stream": "main",
         }
         print("Extended context binding: " + json.dumps(receipt, sort_keys=True), flush=True)
