@@ -8,6 +8,8 @@ before retiring the preceding durable head.
 
 import hashlib
 import json
+from copy import copy
+from itertools import islice
 
 SCHEMA = "urn:coherence:response-end:v1"
 
@@ -240,3 +242,174 @@ def lookup_response_end(scheduler, status):
             status.req, "offload_endpoint", "rejected", "no_endpoint_tier"
         )
     return False, None
+
+
+class CachePreviewEvents:
+    """The scratch lookup must not emit regular request events."""
+
+    def record_lookup(self, *_args):
+        pass
+
+    record_partial_lookup = record_lookup
+
+
+class CachePreviewStorage:
+    """Read-only inputs for the existing offload scheduler lookup."""
+
+    def __init__(self, primary, disk, ram, endpoint):
+        self.primary = primary
+        self.disk = disk
+        self.ram = ram
+        self.endpoint = endpoint
+        self.secondary_tiers = (self,)
+        self.consult_disk = True
+
+    def response_end_head(self, _context):
+        return self.endpoint
+
+    def lookup(self, key, _context):
+        from qwen_radiance_chat_tier import object_key
+        from vllm.v1.kv_offload.base import LookupResult
+
+        block = self.primary._policy.get(key)
+        if block is not None:
+            return LookupResult.HIT if block.is_ready else LookupResult.HIT_PENDING
+        name = object_key(key)
+        if name in self.ram or self.consult_disk and name in self.disk:
+            return LookupResult.HIT
+        return LookupResult.MISS
+
+    def can_stage(self, request):
+        """Prove possible promotions cannot displace a key this request can use."""
+        from vllm.v1.kv_offload.base import get_offload_block_hash
+        from vllm.v1.kv_offload.cpu.policies.lru import LRUCachePolicy
+
+        hashes = {bytes(value).hex() for value in request.block_hashes}
+        if isinstance(self.endpoint, dict):
+            digest = self.endpoint.get("prefix_sha256")
+            if isinstance(digest, str):
+                hashes.add(digest)
+        # Include possible asynchronous speculative lookups as well as the
+        # final dependencies. Promotion capacity cannot depend on I/O order.
+        possible = sum(
+            name.partition("-")[2].removesuffix(".qkv") in hashes
+            for name in self.ram | self.disk
+        )
+        evictions = possible - self.primary._get_num_free_blocks()
+        if evictions <= 0:
+            return True
+        policy = self.primary._policy
+        if not isinstance(policy, LRUCachePolicy):
+            return False
+        oldest = tuple(islice(policy.evictable_blocks, evictions))
+        return len(oldest) == evictions and all(
+            bytes(get_offload_block_hash(key)).hex() not in hashes for key in oldest
+        )
+
+
+def _preview_offload(connector, request, local, view):
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (
+        RequestOffloadState,
+        _create_req_context,
+    )
+    from vllm.v1.kv_offload.base import RequestOffloadingContext
+
+    # Reset the per-request endpoint selected by the preceding scratch pass.
+    request = copy(request)
+    scratch = copy(connector)
+    scratch.manager = view
+    scratch._events_tracker = CachePreviewEvents()
+    status = RequestOffloadState(
+        config=scratch.config,
+        req=request,
+        req_context=_create_req_context(request),
+        offloading_context=RequestOffloadingContext(),
+        num_locally_computed_tokens=local,
+    )
+    status.update_offload_keys()
+    return scratch._lookup(status)
+
+
+def check_cache_reuse(core, tokens, salt, params):
+    """Inspect one settled request's scheduling decision without adding the request."""
+    try:
+        from qwen_radiance_fair_scheduler import bank_key
+        from vllm.sampling_params import SamplingParams
+        from vllm.v1.request import Request
+
+        scheduler = core.scheduler
+        if scheduler.requests or scheduler.pending_switch is not None:
+            return {"status": "unchecked", "reason": "scheduler_busy"}
+        request = Request(
+            request_id="qwen-cache-preview",
+            prompt_token_ids=tokens,
+            sampling_params=SamplingParams(max_tokens=1),
+            pooling_params=None,
+            cache_salt=salt,
+            block_hasher=core.request_block_hasher,
+        )
+        request.kv_transfer_params = params
+        request.qwen_cache_preview = True
+        key = bank_key(request)
+        banks = scheduler.banks
+        bank = banks.managers.get(key)
+        if bank is None and not banks.managers and banks.active is None:
+            bank = banks.initial
+
+        local = 0
+        divergent = False
+        connector = scheduler.connector
+        if bank is not None:
+            endpoint = getattr(bank, "qwen_response_end", None)
+            if endpoint is not None and scheduler.response_end_enabled:
+                local = endpoint.preview_tokens(request)
+                if local:
+                    return _checked_preview(len(tokens), local, False)
+            # vLLM's default incremental report mode does not emit events.
+            if connector is not None and connector.supports_divergent_local_hybrid_hits:
+                _, local, _, divergent = bank.get_computed_blocks_for_connector(request)
+            else:
+                _, local, _ = bank.get_computed_blocks(request)
+        if connector is None:
+            return _checked_preview(len(tokens), local, False)
+
+        offload = connector.connector_scheduler
+        manager = offload.manager
+        tiers = manager.secondary_tiers
+        if len(tiers) != 1 or not hasattr(tiers[0], "preview_contents"):
+            return {"status": "unchecked", "reason": "unsupported_cache_tiers"}
+        if offload._req_status or manager._jobs or manager._pending_load_submissions:
+            return {"status": "unchecked", "reason": "cache_transfer_pending"}
+        if request.skip_reading_prefix_cache:
+            return _checked_preview(len(tokens), local, False)
+
+        endpoint, ram, disk = tiers[0].preview_contents(params["qwen_chat"])
+        view = CachePreviewStorage(manager.primary_tier, disk, ram, endpoint)
+        local_aligned = local - local % scheduler.block_size
+        hit = _preview_offload(offload, request, local_aligned, view)
+        if hit is None:
+            return {"status": "unchecked", "reason": "cache_transfer_pending"}
+        if not view.can_stage(request):
+            return {"status": "unchecked", "reason": "promotion_capacity_unverified"}
+        if hit <= local - local_aligned:
+            if divergent:
+                _, local, _ = bank.get_computed_blocks(request)
+            return _checked_preview(len(tokens), local, False)
+        view.consult_disk = False
+        without_disk = _preview_offload(offload, request, local_aligned, view)
+        if without_disk is None:
+            return {"status": "unchecked", "reason": "cache_transfer_pending"}
+        return _checked_preview(len(tokens), local_aligned + hit, without_disk < hit)
+    except Exception:  # noqa: BLE001 - private check details never leave the engine.
+        return {"status": "unchecked", "reason": "cache_state_unavailable"}
+
+
+def _checked_preview(total, matched, disk_restore_pending):
+    if not 0 <= matched < total:
+        return {"status": "unchecked", "reason": "invalid_cache_boundary"}
+    return {
+        "status": "checked",
+        "matched_tokens": matched,
+        "total_tokens": total,
+        "disk_restore_pending": disk_restore_pending,
+    }

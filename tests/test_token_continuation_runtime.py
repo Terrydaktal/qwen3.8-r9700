@@ -860,6 +860,48 @@ def test_compaction_preserves_generated_history_instead_of_reencoding(setup_runt
     assert not ledger._active
 
 
+def test_cache_preview_uses_exact_generated_ids_and_keeps_the_real_journal_unleased(
+    setup_runtime,
+):
+    ledger, _ = setup_runtime
+    tokenizer, req = compaction_setup()
+    req = req.model_copy(update={"add_generation_prompt": True})
+    req.messages.append({"role": "user", "content": "next"})
+    files_before = {path.name: path.read_bytes() for path in ledger.root.iterdir()}
+    ids, still_current = asyncio.run(
+        runtime.prepare_cache_reuse(CompactionServing(tokenizer), req)
+    )
+    assert ids[:3] == PROMPT + GENERATED
+    assert still_current()
+    assert not ledger._active
+    assert {
+        path.name: path.read_bytes() for path in ledger.root.iterdir()
+    } == files_before
+    real_turn = begin(
+        tokenizer,
+        req=req,
+        configuration={**config(), "tokenizer_class": type(tokenizer).__qualname__},
+    )
+    assert not still_current()
+    with pytest.raises(ValueError, match="continuation unavailable"):
+        asyncio.run(runtime.prepare_cache_reuse(CompactionServing(tokenizer), req))
+    assert ledger._active
+    runtime.finish(real_turn, False)
+    assert still_current()
+
+
+def test_cache_preview_for_new_journal_does_not_create_directory(setup_runtime):
+    ledger, _ = setup_runtime
+    tokenizer = CompactionTokenizer()
+    req = CompactionRequest(**vars(request()), add_generation_prompt=True)
+    ids, still_current = asyncio.run(
+        runtime.prepare_cache_reuse(CompactionServing(tokenizer), req)
+    )
+    assert ids[0] == PROMPT[0]
+    assert still_current()
+    assert not ledger.root.exists()
+
+
 @pytest.mark.parametrize(
     ("model_limit", "expectation"),
     [

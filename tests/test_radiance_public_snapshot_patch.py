@@ -425,13 +425,16 @@ def test_chat_storage_abi_authenticates_every_runtime_module_and_launcher():
     path = base / "snapshot-abi-chat-cache-v1.json"
     abi = hashlib.sha256(path.read_bytes()).hexdigest()
     manifest = json.loads(path.read_text())
+    candidate = json.loads((base / "cache-preview-release.json").read_text())
+    assert candidate["parent_runtime_abi"] == abi
+    pending = candidate["files"]
     assert manifest["storage"]["secondary_tier"] == "qwen_chat_fs"
     assert {
         "radiance_cache.py", "radiance_memory.py", "radiance_cache_telemetry.py",
         "radiance_pinned_memory.py", "radiance_kfd_trace.py", "radiance_request_timeline.py",
     } <= manifest["runtime"]["chat_storage"]["modules"].keys()
     for name, expected in manifest["runtime"].get("release_files", {}).items():
-        assert hashlib.sha256((base / name).read_bytes()).hexdigest() == expected
+        assert hashlib.sha256((base / name).read_bytes()).hexdigest() == pending.get(name, expected)
     assert manifest["storage"]["data_abi"] != manifest["storage"]["previous_data_abi"]
     assert manifest["runtime"]["memory_report"]["compatible_runtime_abis"] == []
     extended = manifest["runtime"]["extended_context"]
@@ -443,7 +446,7 @@ def test_chat_storage_abi_authenticates_every_runtime_module_and_launcher():
             if name in ("radiance_cache.py", "radiance_memory.py", "radiance_cache_telemetry.py", "radiance_pinned_memory.py", "radiance_kfd_trace.py", "radiance_request_timeline.py", "radiance_prefix_lineage.py", "radiance_prefix_runtime.py", "radiance_token_continuation.py", "radiance_token_continuation_runtime.py")
             else base
         ) / name
-        assert hashlib.sha256(source.read_bytes()).hexdigest() == expected
+        assert hashlib.sha256(source.read_bytes()).hexdigest() == pending.get(name, expected)
     launcher = base / "launch_public_clean_snapshot_server.sh"
     frontend = (REPO_ROOT / "scripts/pi-radiance-launch-helper").read_text()
     assert f"readonly abi_id={abi}" in launcher.read_text()

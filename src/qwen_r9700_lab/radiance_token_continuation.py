@@ -277,7 +277,7 @@ class TokenContinuationLedger:
             }
 
     @contextmanager
-    def _directory(self):
+    def _directory(self, *, create=True):
         if self.root is None or not self.root.is_absolute() or ".." in self.root.parts:
             raise _InvalidJournal("invalid private root")
         fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
@@ -290,6 +290,8 @@ class TokenContinuationLedger:
                         dir_fd=fd,
                     )
                 except FileNotFoundError:
+                    if not create:
+                        raise
                     os.mkdir(component, 0o700, dir_fd=fd)
                     child = os.open(
                         component,
@@ -318,16 +320,18 @@ class TokenContinuationLedger:
         return info
 
     @contextmanager
-    def _disk_lock(self, directory):
+    def _disk_lock(self, directory, *, preview=False):
+        flags = os.O_RDONLY if preview else os.O_RDWR | os.O_CREAT
         fd = os.open(
             ".lock",
-            os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+            flags | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
             0o600,
             dir_fd=directory,
         )
         try:
             self._regular(fd)
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            mode = fcntl.LOCK_SH if preview else fcntl.LOCK_EX
+            fcntl.flock(fd, mode | fcntl.LOCK_NB)
             yield
         finally:
             os.close(fd)
@@ -569,6 +573,53 @@ class TokenContinuationLedger:
                 active.leases.discard(lease.token)
                 if not active.leases:
                     self._active.pop(lease.identity.key, None)
+
+    def _preview_record(self, identity):
+        """Read the settled basis without changing MRU state or creating files."""
+        with self._lock:
+            if (
+                identity.key in self._active
+                or sum(len(row.leases) for row in self._active.values()) >= self.max_pending
+            ):
+                raise ValueError("continuation journal has an active turn")
+            if self.root is None:
+                record = self._records.get(identity.key)
+            else:
+                try:
+                    with self._directory(create=False) as directory:
+                        try:
+                            with self._disk_lock(directory, preview=True):
+                                record = self._read(directory, identity.key)
+                        except FileNotFoundError:
+                            if self._read(directory, identity.key) is not None:
+                                raise ValueError("continuation journal lock is missing") from None
+                            record = None
+                except FileNotFoundError:
+                    return None
+            return record if record and record.identity_digest == identity.digest else None
+
+    def fork_preview(self, identity):
+        """Give the real renderer an isolated, in-memory view of the same journal."""
+        record = self._preview_record(identity)
+        snapshot = TokenContinuationLedger(
+            root="",
+            max_chats=self.max_chats,
+            max_tokens=self.max_tokens,
+            max_bytes=self.max_bytes,
+            max_pending=self.max_pending,
+        )
+        if record is not None:
+            snapshot._records[identity.key] = record
+        version = record.version if record is not None else None
+
+        def current():
+            try:
+                observed = self._preview_record(identity)
+            except (OSError, ValueError):
+                return False
+            return (observed.version if observed is not None else None) == version
+
+        return snapshot, current
 
     def propose(
         self,

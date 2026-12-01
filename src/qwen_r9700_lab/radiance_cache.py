@@ -335,34 +335,42 @@ def decode_block(data: bytes, expected_size: int) -> bytes:
 
 
 class ChatStore:
-    def __init__(self, data_root: Path | str, chat: dict):
+    def __init__(self, data_root: Path | str, chat: dict, *, create: bool = True):
         self.chat = identity(chat)
         self.root = Path(data_root)
         real_directory(self.root)
         self.managed = self.root / FORMAT
-        self.managed.mkdir(exist_ok=True, mode=0o700)
-        real_directory(self.managed)
         self.directory = self.managed / self.chat["id"]
-        self.directory.mkdir(exist_ok=True, mode=0o700)
-        real_directory(self.directory)
         self.generations = self.directory / "generations"
-        self.generations.mkdir(exist_ok=True, mode=0o700)
-        real_directory(self.generations)
+        for path in (self.managed, self.directory, self.generations):
+            if create:
+                path.mkdir(exist_ok=True, mode=0o700)
+            real_directory(path)
         self.generation = self.generations / self.chat["generation"]
         self._verified = {}
 
     @contextlib.contextmanager
-    def lock(self, *, exclusive: bool = False):
-        fd = os.open(self.directory / ".lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    def lock(self, *, exclusive: bool = False, preview: bool = False):
+        flags = os.O_RDONLY | os.O_NONBLOCK if preview else os.O_CREAT | os.O_RDWR
+        fd = os.open(self.directory / ".lock", flags | os.O_NOFOLLOW, 0o600)
         try:
+            if preview and not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise ValueError("invalid chat lock")
             with cache_telemetry.span("snapshot_lock", minimum_ms=0.05):
-                fcntl.flock(fd, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
+                mode = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
+                fcntl.flock(fd, mode | (fcntl.LOCK_NB if preview else 0))
             yield
         finally:
             os.close(fd)
 
-    def metadata(self) -> dict:
+    def metadata(self, *, preview: bool = False) -> dict:
         path = self.directory / "chat.json"
+        if preview:
+            info = _maintenance_json(path, limit=1024 * 1024)
+            if info.get("id") != self.chat["id"] or info.get("format") != FORMAT:
+                raise ValueError("snapshot metadata identity differs")
+            identity(info)
+            return info
         if path.is_symlink():
             raise ValueError("chat metadata is a symlink")
         return json.loads(path.read_text()) if path.exists() else {}

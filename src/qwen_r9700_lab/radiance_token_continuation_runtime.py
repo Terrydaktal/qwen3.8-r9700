@@ -473,6 +473,8 @@ def begin(state, request, tokenizer, config):
             ):
                 return _report(state, "unsupported_messages")
         history = _digest(messages)
+        if state.get("cache_reuse_preview"):
+            ledger, state["cache_preview_current"] = ledger.fork_preview(identity)
         lease = ledger.begin(identity)
         if lease is None:
             return _report(state, "overlapping_or_unavailable")
@@ -1067,6 +1069,55 @@ def full_choices(state, choices):
     # Non-streamed output has a different ID accounting contract and is not
     # admitted by begin(). Keep the hook explicit for future support.
     return None
+
+
+async def prepare_cache_reuse(serving, request):
+    """Render the real next streaming request without acquiring a turn lease."""
+    try:
+        import qwen_radiance_request_timeline as timeline
+    except ModuleNotFoundError as error:
+        if error.name != "qwen_radiance_request_timeline":
+            raise
+        from qwen_r9700_lab import radiance_request_timeline as timeline
+
+    tokenizer = serving.renderer.tokenizer
+    if tokenizer is None:
+        raise ValueError("cache preview tokenizer unavailable")
+    state = {"cache_reuse_preview": True, "observed": set()}
+    context_token = timeline._request.set(state)
+    try:
+        timeline.prefix_begin(
+            request, tokenizer, serving._effective_chat_template_kwargs(request)
+        )
+        turn = state.get("token_continuation")
+        still_current = state.get("cache_preview_current")
+        if turn is None or still_current is None:
+            raise ValueError("cache preview continuation unavailable")
+
+        result = await serving.render_chat_request(request)
+        if not isinstance(result, tuple) or len(result) != 2:
+            raise ValueError("cache preview rendering failed")
+        items = timeline.prefix_rendered(serving, result[1])
+        if (
+            not isinstance(items, list)
+            or len(items) != 1
+            or items[0].get("type") != "token"
+            or turn.get("failed")
+            or not turn["template_supported"]
+            or not still_current()
+        ):
+            raise ValueError("cache preview admission changed")
+        tokens = serving._extract_prompt_components(items[0]).token_ids
+        if (
+            not isinstance(tokens, list)
+            or not tokens
+            or len(tokens) >= serving.model_config.max_model_len
+            or any(type(token) is not int or not 0 <= token < 2**31 for token in tokens)
+        ):
+            raise ValueError("cache preview tokens unavailable")
+        return tokens, still_current
+    finally:
+        timeline._request.reset(context_token)
 
 
 async def prepare_compaction(serving, request, instruction, context_window):

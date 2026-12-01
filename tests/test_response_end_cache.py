@@ -91,6 +91,135 @@ def test_endpoint_dependency_set_retains_full_kv_and_only_current_recurrence(
 
 
 @pytest.mark.parametrize(
+    ("mode", "matched", "disk_required", "reason"),
+    [
+        ("cold", 0, False, None),
+        ("disk", 4, True, None),
+        ("evictable_other_chat", 4, True, None),
+        ("ram_tail", 4, False, None),
+        ("primary", 4, False, None),
+        ("parked_gpu_endpoint", 23, False, None),
+        ("insufficient_primary", None, None, "promotion_capacity_unverified"),
+        ("busy", None, None, "scheduler_busy"),
+        ("store_pending", None, None, "cache_transfer_pending"),
+    ],
+)
+def test_preview_uses_scratch_cache_matcher_without_touching_scheduler(
+    monkeypatch, endpoint_status, mode, matched, disk_required, reason
+):
+    base_status, _, lookup = endpoint_status
+    base = sys.modules["vllm.v1.kv_offload.base"]
+    base.RequestOffloadingContext = object
+    base.get_offload_block_hash = lambda key: key[0]
+    block_hash = base_status.req.block_hashes[0]
+    key = (block_hash, 0)
+    object_name = f"g0-{block_hash.hex()}.qkv"
+    tiers = ModuleType("qwen_radiance_chat_tier")
+    tiers.object_key = lambda value: f"g{value[1]}-{value[0].hex()}.qkv"
+    monkeypatch.setitem(sys.modules, tiers.__name__, tiers)
+    policy_spec = ModuleType("vllm.v1.kv_offload.cpu.policies.lru")
+
+    class LRUCachePolicy:
+        evictable_blocks = {
+            (b"other-chat".ljust(32), 0) if mode == "evictable_other_chat" else key: None
+        }
+
+        def get(self, value):
+            return SimpleNamespace(is_ready=True) if mode == "primary" and key == value else None
+
+    policy_spec.LRUCachePolicy = LRUCachePolicy
+    monkeypatch.setitem(sys.modules, policy_spec.__name__, policy_spec)
+    fair = ModuleType("qwen_radiance_fair_scheduler")
+    fair.bank_key = lambda _: "chat"
+    monkeypatch.setitem(sys.modules, fair.__name__, fair)
+    sampling = ModuleType("vllm.sampling_params")
+    sampling.SamplingParams = SimpleNamespace
+    monkeypatch.setitem(sys.modules, sampling.__name__, sampling)
+    requests = ModuleType("vllm.v1.request")
+
+    def make_request(**values):
+        values.update(
+            block_hashes=base_status.req.block_hashes,
+            skip_reading_prefix_cache=False,
+        )
+        return SimpleNamespace(**values)
+
+    requests.Request = make_request
+    monkeypatch.setitem(sys.modules, requests.__name__, requests)
+    connector = ModuleType(
+        "vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler"
+    )
+    connector._create_req_context = lambda _: None
+    connector.RequestOffloadState = lambda **values: SimpleNamespace(
+        **values, update_offload_keys=lambda: None
+    )
+    monkeypatch.setitem(sys.modules, connector.__name__, connector)
+
+    class ScratchMatcher:
+        config = SimpleNamespace()
+        _events_tracker = object()
+        _req_status = {}
+
+        def _lookup(self, status):
+            assert isinstance(self._events_tracker, offload.CachePreviewEvents)
+            return 4 if self.manager.lookup(key, status.req_context) is lookup.HIT else 0
+
+    matcher = ScratchMatcher()
+    tier = SimpleNamespace(
+        preview_contents=lambda _: (
+            None,
+            {object_name} if mode == "ram_tail" else set(),
+            {object_name} if mode in {"disk", "insufficient_primary", "evictable_other_chat"} else set(),
+        )
+    )
+    manager = SimpleNamespace(
+        _jobs={1: object()} if mode == "store_pending" else {},
+        _pending_load_submissions={},
+        secondary_tiers=[tier],
+        primary_tier=SimpleNamespace(
+            _policy=LRUCachePolicy(),
+            _get_num_free_blocks=lambda: 0
+            if mode in {"insufficient_primary", "evictable_other_chat"}
+            else 4,
+        ),
+    )
+    matcher.manager = manager
+    original_tracker = matcher._events_tracker
+    bank = SimpleNamespace(
+        qwen_response_end=SimpleNamespace(preview_tokens=lambda _: 23),
+    )
+    core = SimpleNamespace(
+        request_block_hasher=None,
+        scheduler=SimpleNamespace(
+            requests={"busy": object()} if mode == "busy" else {},
+            pending_switch=None,
+            response_end_enabled=True,
+            block_size=4,
+            banks=SimpleNamespace(
+                active="other",
+                managers={"chat": bank} if mode == "parked_gpu_endpoint" else {},
+            ),
+            connector=SimpleNamespace(
+                connector_scheduler=matcher, supports_divergent_local_hybrid_hits=False
+            ),
+        ),
+    )
+    result = offload.check_cache_reuse(core, list(range(26)), "chat-A", {"qwen_chat": {}})
+    assert matcher.manager is manager
+    assert matcher._events_tracker is original_tracker
+    assert not matcher._req_status
+    if reason:
+        assert result == {"status": "unchecked", "reason": reason}
+    else:
+        assert result == {
+            "status": "checked",
+            "total_tokens": 26,
+            "matched_tokens": matched,
+            "disk_restore_pending": disk_required,
+        }
+
+
+@pytest.mark.parametrize(
     "mutation",
     [
         {"tokens": True},

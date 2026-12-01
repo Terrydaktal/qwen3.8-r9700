@@ -285,6 +285,17 @@ PRIORITY_CORE = (
 )
 
 
+CACHE_PREVIEW_CORE = (
+    (
+        "    def execute_dummy_batch(self):\n",
+        "    def qwen_check_cache_reuse(self, tokens: list, salt: str, params: dict) -> dict:\n"
+        "        from qwen_radiance_response_offload import check_cache_reuse\n"
+        "        return check_cache_reuse(self, tokens, salt, params)\n\n"
+        "    def execute_dummy_batch(self):\n",
+    ),
+)
+
+
 def apply_replacements(text, replacements):
     for old, new in replacements:
         if text.count(new) == 1:
@@ -296,7 +307,7 @@ def apply_replacements(text, replacements):
 
 
 def tool_handover_core(text):
-    for old, new in reversed(PRIORITY_CORE):
+    for old, new in reversed((*PRIORITY_CORE, *CACHE_PREVIEW_CORE)):
         if text.count(new) == 1:
             text = text.replace(new, old)
     for old, new in TOOL_HANDOVER_CORE:
@@ -307,7 +318,9 @@ def tool_handover_core(text):
         V028_ENGINE_CORE_SHA256,
     ):
         raise ValueError("tool handover engine source differs from the pinned runtime")
-    return apply_replacements(apply_replacements(text, TOOL_HANDOVER_CORE), PRIORITY_CORE)
+    return apply_replacements(
+        apply_replacements(text, TOOL_HANDOVER_CORE), (*PRIORITY_CORE, *CACHE_PREVIEW_CORE)
+    )
 
 
 def memory_report_worker(text):

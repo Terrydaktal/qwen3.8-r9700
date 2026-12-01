@@ -68,6 +68,8 @@ def record_response_end_decision(request, source, outcome, reason, **counts):
     request/source/tier. Changed reasons or counts are always recorded. No
     prefix hashes, salts, token values, paths or exception messages are emitted.
     """
+    if getattr(request, "qwen_cache_preview", False):
+        return
     value = {
         "cache_source": source
         if source in {"gpu_endpoint", "offload_endpoint", "gpu_blocks"}
@@ -369,6 +371,13 @@ class ResponseEndCache:
             elif actual[2] != entry["identity"][2]:
                 reason = "partial_prefix_changed"
         return reason
+
+    def preview_tokens(self, request):
+        """Apply endpoint eligibility without dropping bookmarks or pinning pages."""
+        for entry in (self.entry, self.previous_entry):
+            if not self._rejection_reason(request, entry):
+                return entry["tokens"]
+        return 0
 
     def lookup(self, request):
         request.qwen_response_end_local = 0

@@ -228,3 +228,104 @@ def test_compaction_preparation_authenticates_before_cpu_journal_access(
     if case == "unauthorized":
         assert not reads
     assert "private synthetic" not in json.dumps(result.content)
+
+
+@pytest.mark.parametrize(
+    ("case", "code", "called", "reason"),
+    [
+        ("valid", 200, True, None),
+        ("changed", 200, True, "continuation_changed"),
+        ("unauthorized", 401, False, None),
+        ("old_abi", 409, False, None),
+        ("force_flush", 400, False, None),
+    ],
+)
+def test_cache_reuse_preview_only_uses_authenticated_cpu_utility(
+    monkeypatch, case, code, called, reason
+):
+    responses = ModuleType("starlette.responses")
+    responses.JSONResponse = lambda content, status_code=200: SimpleNamespace(
+        content=content, status_code=status_code
+    )
+    monkeypatch.setitem(sys.modules, responses.__name__, responses)
+    spec = importlib.util.spec_from_file_location(
+        "cache_preview_guard",
+        Path(__file__).resolve().parents[1]
+        / "experiments/radiance-public/radiance_request_guard.py",
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    protocols = ModuleType("vllm.entrypoints.openai.chat_completion.protocol")
+    protocols.ChatCompletionRequest = SimpleNamespace(
+        model_validate=lambda value: SimpleNamespace(**value)
+    )
+    monkeypatch.setitem(sys.modules, protocols.__name__, protocols)
+    adapter = ModuleType("qwen_radiance_token_continuation_runtime")
+
+    async def render(_serving, request):
+        assert request.stream and request.add_special_tokens is False
+        return [1, 2, 3], lambda: case != "changed"
+
+    adapter.prepare_cache_reuse = render
+    monkeypatch.setitem(sys.modules, adapter.__name__, adapter)
+    monkeypatch.setenv("QWEN_RADIANCE_CACHE_ABI", "a" * 64)
+    chat = {"id": "b" * 64, "generation": "c" * 64}
+    params = {
+        "qwen_chat": chat,
+        "qwen_snapshot_abi": "old" if case == "old_abi" else "a" * 64,
+    }
+    if case == "force_flush":
+        params["qwen_force_tail_flush"] = True
+    salt = f"qwen-chat-cache-v1:{chat['id']}:{chat['generation']}"
+
+    async def stream():
+        assert case != "unauthorized"
+        yield json.dumps(
+            {
+                "model": "synthetic",
+                "messages": [{"role": "user", "content": "fixture"}],
+                "cache_salt": salt,
+                "kv_transfer_params": params,
+            }
+        ).encode()
+
+    utility_calls = []
+
+    async def utility(*args):
+        utility_calls.append(args)
+        return {
+            "status": "checked", "total_tokens": 3, "matched_tokens": 2,
+            "disk_restore_pending": False,
+        }
+
+    class AuthenticationMiddleware:
+        def __init__(self, app):
+            assert app is None
+
+        def verify_token(self, headers):
+            return headers.get("authorization") == "Bearer fixture"
+
+    async def inference(_request):
+        raise AssertionError("a preview must not create an inference request")
+
+    request = SimpleNamespace(
+        method="POST",
+        url=SimpleNamespace(path="/qwen/check-cache-reuse"),
+        stream=stream,
+        headers={"authorization": "Bearer wrong" if case == "unauthorized" else "Bearer fixture"},
+        app=SimpleNamespace(
+            user_middleware=[SimpleNamespace(cls=AuthenticationMiddleware, kwargs={})],
+            state=SimpleNamespace(
+                openai_serving_chat=SimpleNamespace(
+                    models=SimpleNamespace(is_base_model=lambda _: True)
+                ),
+                engine_client=SimpleNamespace(
+                    engine_core=SimpleNamespace(call_utility_async=utility)
+                ),
+            ),
+        ),
+    )
+    result = asyncio.run(module.require_snapshot_abi(request, inference))
+    assert result.status_code == code
+    assert utility_calls == ([("qwen_check_cache_reuse", [1, 2, 3], salt, params)] if called else [])
+    assert result.content.get("reason") == reason

@@ -567,6 +567,59 @@ def new_tier(module):
     return tier
 
 
+@pytest.mark.parametrize("registered_old_generation", [False, True])
+def test_preview_opens_durable_checkpoint_before_request_admission(
+    monkeypatch, tmp_path, registered_old_generation
+):
+    module = load_tier(monkeypatch)
+    tier = new_tier(module)
+    tier._root = tmp_path
+    old = store(tmp_path)
+    current = store(tmp_path, generation="resumed")
+    assert current.write(FIRST, memoryview(BLOCK))
+    endpoint = {
+        "schema": "urn:coherence:response-end:v1",
+        "tokens": 1701,
+        "prefix_sha256": "d" * 64,
+        "block_size": 1648,
+        "hash_size": 1648,
+        "groups": 1,
+    }
+    assert current.publish([FIRST], 1701, len(BLOCK), response_end=endpoint)
+    chat_id, generation = current.chat["id"], current.chat["generation"]
+    if registered_old_generation:
+        tier._chat_stores[chat_id] = old
+    attached_before = dict(tier._chat_stores)
+    tier._tail_heads[chat_id, generation] = {"tail_blocks": {SECOND: BLOCK}}
+    metadata = current.directory / "chat.json"
+    before = metadata.read_bytes()
+
+    def forbidden(*_args, **_kwargs):
+        raise AssertionError("preview attempted to create or activate snapshot storage")
+
+    monkeypatch.setattr(Path, "mkdir", forbidden)
+    monkeypatch.setattr(cache.ChatStore, "activate", forbidden)
+    assert tier.preview_contents(current.chat) == (endpoint, set(), {FIRST})
+    assert tier._chat_stores == attached_before
+    assert tier._tail_heads[chat_id, generation] == {"tail_blocks": {SECOND: BLOCK}}
+    assert metadata.read_bytes() == before
+
+
+def test_preview_requires_existing_uncontended_snapshot_lock(monkeypatch, tmp_path):
+    module = load_tier(monkeypatch)
+    tier = new_tier(module)
+    tier._root = tmp_path
+    current = store(tmp_path)
+    with current.lock(exclusive=True), pytest.raises(BlockingIOError):
+        tier.preview_contents(current.chat)
+    lock = current.directory / ".lock"
+    lock.unlink()
+    with pytest.raises(FileNotFoundError):
+        tier.preview_contents(current.chat)
+    assert not lock.exists()
+    assert not tier._chat_stores
+
+
 @pytest.mark.parametrize("damage", [False, True])
 def test_load_completion_invalidates_a_failed_cached_hit(monkeypatch, tmp_path, damage):
     module = load_tier(monkeypatch)

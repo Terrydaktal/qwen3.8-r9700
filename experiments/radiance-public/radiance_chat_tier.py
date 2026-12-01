@@ -331,6 +331,52 @@ class ChatFileSystemTierManager(FileSystemTierManager):
             return metadata.get("response_end")
         return None
 
+    def preview_contents(self, chat):
+        """Observe the current tier without activating a generation or touching its LRU."""
+        if not self._chat_mutex.acquire(blocking=False):
+            raise ValueError("snapshot tier is changing")
+        try:
+            store = self._chat_stores.get(chat["id"])
+            registered = store is not None and store.chat["generation"] == chat["generation"]
+            if not registered:
+                managed = self._root / FORMAT
+                real_directory(managed)
+                directory = managed / chat["id"]
+                if not directory.is_symlink() and not directory.exists():
+                    return None, set(), set()
+                # The active backend need not have admitted this chat yet. Open
+                # its durable state without attaching it or running activation.
+                store = ChatStore(self._root, chat, create=False)
+            with store.lock(preview=True):
+                metadata = store.metadata(preview=True)
+                if metadata.get("generation") != chat["generation"]:
+                    generation = store.generations / chat["generation"]
+                    if chat["generation"] in metadata.get("retired_generations", []):
+                        return None, set(), set()
+                    if not generation.is_symlink() and not generation.exists():
+                        # Admission can create this generation, but it cannot
+                        # recover durable blocks from an absent directory.
+                        return None, set(), set()
+                    raise ValueError("snapshot generation not loaded")
+                real_directory(store.generation)
+                disk = set()
+                with os.scandir(store.generation) as objects:
+                    for item in objects:
+                        if not item.name.endswith(".qkv"):
+                            continue
+                        if not item.is_file(follow_symlinks=False):
+                            raise ValueError("unsafe snapshot object")
+                        disk.add(item.name)
+                key = (chat["id"], chat["generation"])
+                # Actual admission discards old tail bookkeeping when it first
+                # opens a durable generation or switches to a new one.
+                tail = self._tail_heads.get(key) if registered else None
+                if tail is not None:
+                    return tail.get("response_end"), set(tail["tail_blocks"]), disk
+                return metadata.get("response_end"), set(), disk
+        finally:
+            self._chat_mutex.release()
+
     def _store(self, state, keys, offsets):
         view = self._primary_kv_view.cast("B")
         disk_blocks = []

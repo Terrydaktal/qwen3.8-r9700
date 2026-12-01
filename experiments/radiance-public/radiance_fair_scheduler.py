@@ -1131,6 +1131,8 @@ class FairScheduler(Scheduler):
         self.drop_banks = []
         self.last_status = 0.0
         self.switch_count = 0
+        self.cache_preview_instance = os.urandom(16).hex()
+        self.cache_preview_admissions = 0
         self.last_handover_seconds = 0.0
         self._step_worker_metadata = None
         self._decode_sync_epochs = {}
@@ -1163,6 +1165,7 @@ class FairScheduler(Scheduler):
                 self.request_phases.live.pop(request.request_id, None)
             raise
         self.queued_at[request.request_id] = time.monotonic()
+        self.cache_preview_admissions = getattr(self, "cache_preview_admissions", 0) + 1
         self._publish_status(force=True)
 
     def _phase(self, request, phase, blocker=None):
@@ -1924,6 +1927,9 @@ class FairScheduler(Scheduler):
                 "updated_at": published_at,
                 "quantum_seconds": self.quantum,
                 "switches": self.switch_count,
+                **({"cache_preview_instance": self.cache_preview_instance,
+                    "cache_preview_admissions": self.cache_preview_admissions}
+                   if hasattr(self, "cache_preview_instance") else {}),
                 "cached_chats": len(self.banks.managers),
                 "max_cached_chats": self.max_banks,
                 **({"tool_grace": self.grace_status} if self.grace_status is not None else {}),
