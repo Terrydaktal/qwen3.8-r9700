@@ -70,7 +70,7 @@
     "experiments/radiance-public/optimized_pi_release.py": "264d2acad78642f6bcb29220ee855105bf9d3f38633c8c0cae428c1c750f287d",
     "experiments/radiance-public/runtime-radiance-1.0.16.json": "a675da0db7c2c64a58762e90874eeab6a9319db8d34effa813f0e316d2203675",
     "experiments/radiance-public/patch_streaming_snapshot.py": "d3f67e813275bf8331e2d586e74c6e466307d39f0953396431c8c00c501259dd",
-    "experiments/radiance-public/patch_chat_snapshot.py": "789b4010f125f691fc94fb63fdd8b8d9e8704e8cbf996059d1990569ed6a01e9",
+    "experiments/radiance-public/patch_chat_snapshot.py": "6486d49c6c38cc3b13d5cfa84cd5de75a407e2726fbe87f3e80ae1a10a25d6a0",
     "experiments/radiance-public/radiance_chat_tier.py": "b5374b9e3f5ce1b7e272607946561d37f177fd8d4d4d53b2523fd032815231a0",
     "experiments/radiance-public/radiance_fair_scheduler.py": "3e51431c60ad71ff871391fcf0689e9cd067a5f52b3c6f171892164ad71e1064",
     "experiments/radiance-public/radiance_request_guard.py": "f6cae439345513c517d4b2c4967321a7f8710136883d2d8b931e8e3b05242ee6",
@@ -112,9 +112,9 @@
     "src/qwen_r9700_lab/radiance_cache_telemetry.py": "ac37310daff0703e15407165557257b087e9b44cc4734dcbf31f67eac6e87ec0",
     "src/qwen_r9700_lab/radiance_pinned_memory.py": "2cae967d6fbd835faacf4047e582d9f98f8417b6aa72834d14426d1451eea334",
     "src/qwen_r9700_lab/radiance_kfd_trace.py": "1e9d6e145f4226dd8dd7d2195d2c95f4b2b45260fdf01adecf8cfbaf0bed82f2",
-    "src/qwen_r9700_lab/radiance_request_timeline.py": "1a9defcec05132dfafbe06d07b66a43e29124b2f15fad73d01749466e6405c42",
+    "src/qwen_r9700_lab/radiance_request_timeline.py": "89282afacb18ae7dacff7b969a135e52181095566c57601f2f549dbdb78f8cc3",
     "src/qwen_r9700_lab/radiance_token_continuation.py": "e8443df1550c1116d933e1022c269cd46725c399982dcbf61809a6ca419d8542",
-    "src/qwen_r9700_lab/radiance_token_continuation_runtime.py": "5899e8e92b052a65776c2ad592a5fe63bf12e446d2591e17dcaf84b82c7f6757"
+    "src/qwen_r9700_lab/radiance_token_continuation_runtime.py": "bebf62674358675f5eb8475de4b93bec1d2851813d9143d8a1895eb58a232e09"
   },
   "support_files": {
     "support/libhsa-runtime64.so.1.21.0": "38ec92308ff664afec6b7e58299c2b487c5dd849f957633b26fd959cb631bbda"

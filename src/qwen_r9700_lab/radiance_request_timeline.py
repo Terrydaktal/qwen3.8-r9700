@@ -1,7 +1,8 @@
 """Content-free request boundaries, including the work before engine admission.
 
-The ASGI observer does not decode a body or inspect a streamed response. API
-hooks retain only opaque identifier hashes and the presence of output fields.
+The ASGI observer does not decode a body or inspect a streamed response. Timing
+hooks retain opaque identifier hashes and output-field presence. Tool previews
+are ephemeral parser-side display data and are never added to telemetry.
 All timings are host monotonic clocks; no GPU wait is added.
 """
 
@@ -10,6 +11,7 @@ from __future__ import annotations
 import contextvars
 import functools
 import hashlib
+import json
 import os
 import re
 import stat
@@ -227,6 +229,320 @@ def prefix_rendered(serving, engine_inputs):
 def prefix_full_choices(choices):
     _continuation("full_choices", choices)
     return _prefix("full_choices", choices)
+
+
+def tool_prefill_breakdown(prompt_tokens, cached_tokens):
+    """Return per-tool counts for the admitted prompt and observed cache hit."""
+    return _continuation("tool_prefill_usage", prompt_tokens, cached_tokens)
+
+
+def tool_prefill_usage(usage, cached_tokens):
+    """Attach optional per-tool counts to the final streaming usage report."""
+    if usage is not None:
+        breakdown = tool_prefill_breakdown(usage.prompt_tokens, cached_tokens)
+        if breakdown is not None:
+            usage.qwen_tool_prefill = breakdown
+
+
+class GeneratedBlockUsage:
+    """Verify semantic counts against the raw Qwen3 wrapper-token boundaries."""
+
+    def __init__(self, terminals):
+        self.terminals = terminals
+        self.raw_kind = None
+        self.raw_counts = {"reasoning": 0, "text": 0}
+        self.semantic_counts = {"reasoning": 0, "text": 0}
+        self.undecoded_counts = {"reasoning": 0, "text": 0}
+        self.reasoning_handoff_tokens = 0
+        self._text_prefix_matches = True
+        self.raw_closed = set()
+        self.semantic_closed = set()
+        self.visible = set()
+        self.ambiguous = set()
+        self._reported = {}
+        self.published = []
+
+    def observe_events(self, kind, events):
+        if self.raw_kind is None:
+            self.raw_kind = kind
+        chunk, close = (
+            ("REASONING_CHUNK", "REASONING_END")
+            if kind == "reasoning"
+            else ("TEXT_CHUNK", "TOOL_CALL_START")
+        )
+        for event in events:
+            name = event.type.name
+            if name == chunk:
+                if kind in self.semantic_closed and (event.value or event.token_count):
+                    self.ambiguous.add(kind)
+                self.semantic_counts[kind] += event.token_count
+            elif name == close:
+                self.semantic_closed.add(kind)
+            elif kind == "reasoning" and name == "TEXT_CHUNK":
+                self.reasoning_handoff_tokens += event.token_count
+
+    def _observe_ids(self, token_ids, delta_text):
+        if not delta_text and self.raw_kind != "tool" and not any(
+            token_id in self.terminals for token_id in token_ids
+        ):
+            # The detokenizer can withhold a partial UTF-8 character. The raw
+            # IDs still belong to this phase, even if the lexer sees no text.
+            self.undecoded_counts[self.raw_kind] += len(token_ids)
+        for token_id in token_ids:
+            terminal = self.terminals.get(token_id)
+            kind = self.raw_kind
+            if terminal is None:
+                if kind != "tool":
+                    self.raw_counts[kind] += 1
+            elif terminal == "THINK_END" and kind == "reasoning":
+                self.raw_closed.add(kind)
+                self.raw_kind = "text"
+            elif terminal == "TOOL_START" and kind != "tool":
+                self.raw_closed.add(kind)
+                self.raw_kind = "tool"
+            elif terminal == "TOOL_END" and kind == "tool":
+                self.raw_kind = "text"
+            elif (
+                terminal == "THINK_START" and kind == "text"
+                or terminal == "TOOL_END" and kind != "tool"
+            ):
+                self.ambiguous.add(kind)
+
+    def _matches_terminal_text(self, previous_kind, delta, token_ids, delta_text):
+        if (
+            not token_ids
+            or self.terminals.get(token_ids[-1]) != "__DROP__"
+            or self.raw_kind != "text"
+            or not delta.content
+        ):
+            return False
+        # vLLM keeps the last stop ID but withholds its decoded text. An
+        # absent DROP anchor can leave both parser adapters' text counts at
+        # zero. Verify that the visible delta is the whole raw text region.
+        terminals = [
+            terminal for token_id in token_ids[:-1]
+            if (terminal := self.terminals.get(token_id)) is not None
+        ]
+        if previous_kind == "text" and not terminals:
+            return delta.content == delta_text
+        if previous_kind == "reasoning" and terminals == ["THINK_END"]:
+            prefix, marker, answer = delta_text.partition("</think>")
+            return bool(
+                marker and prefix == (delta.reasoning or "")
+                and answer == delta.content and marker not in answer
+            )
+        return False
+
+    def publish(self, delta, token_ids, delta_text, *, finished, stopped=False):
+        if self.raw_kind is None:
+            return None
+        previous_kind = self.raw_kind
+        previous_text_matches = self._text_prefix_matches
+        self._observe_ids(token_ids, delta_text)
+        plain_answer = "text" not in self.raw_closed and "text" not in self.semantic_closed
+        text_missing = self.raw_counts["text"] - self.semantic_counts["text"]
+        self._text_prefix_matches = 0 <= text_missing <= self.undecoded_counts["text"]
+        if finished:
+            self.raw_closed.update(self.raw_counts)
+            self.semantic_closed.update(self.semantic_counts)
+        if delta.reasoning:
+            self.visible.add("reasoning")
+        if delta.content:
+            self.visible.add("text")
+
+        changed = False
+        for kind in self.raw_counts:
+            if kind not in self.visible or kind not in self.semantic_closed:
+                continue
+            count = self.raw_counts[kind]
+            missing = count - self.semantic_counts[kind]
+            matches = 0 <= missing <= self.undecoded_counts[kind]
+            if kind == "text" and finished and plain_answer and not matches:
+                # A terminal frame can pass the post-reasoning text through
+                # the first parser's flush without IDs in the tool adapter.
+                matches = missing == count == self.reasoning_handoff_tokens
+                if not matches and stopped and previous_text_matches and missing > 0:
+                    matches = self._matches_terminal_text(previous_kind, delta, token_ids, delta_text)
+            exact = (
+                count > 0
+                and kind in self.raw_closed
+                and kind not in self.ambiguous
+                and matches
+            )
+            tokens = count if exact else None
+            if kind not in self._reported or self._reported[kind] != tokens:
+                self._reported[kind] = tokens
+                changed = True
+        if not changed:
+            return None
+        self.published = [
+            {"kind": kind, "tokens": self._reported[kind]}
+            for kind in self.raw_counts
+            if kind in self._reported
+        ]
+        return self.published
+
+
+def generated_block_usage(parser, request):
+    """Enable numeric receipts for the pinned Qwen3 reasoning/tool adapters."""
+    if not request.include_reasoning or request.stop:
+        return None
+    reasoning_adapter = getattr(parser, "reasoning_parser", None)
+    tool_adapter = getattr(parser, "tool_parser", None)
+    reasoning = getattr(getattr(reasoning_adapter, "_parser_engine", None), "_engine", None)
+    tool = getattr(getattr(tool_adapter, "_parser_engine", None), "_engine", None)
+    if reasoning is None or tool is None or reasoning is tool:
+        return None
+    if reasoning.config.name != "qwen3" or tool.config.name != "qwen3":
+        return None
+    terminals = reasoning._resolved_token_ids
+    required = {"THINK_START", "THINK_END", "TOOL_START", "TOOL_END"}
+    actual = set(terminals.values())
+    if not required <= actual <= (required | {"__DROP__"}) or tool._resolved_token_ids != terminals:
+        return None
+
+    tracker = GeneratedBlockUsage(terminals)
+    reasoning._qwen_generated_blocks = tracker
+    reasoning._qwen_generated_block_kind = "reasoning"
+    tool._qwen_generated_blocks = tracker
+    tool._qwen_generated_block_kind = "text"
+    return tracker
+
+
+_TOOL_PREVIEW_CHARACTERS = 512
+_TOOL_PREVIEW_CALLS = 16
+_TOOL_PREVIEW_KEY_CHARACTERS = 128
+
+
+class _ToolPreviewSlot:
+    def __init__(self, name):
+        self.name = name
+        self.parameter = ""
+        self.field = None
+        self.prefix = ""
+        self.value = ""
+
+
+class ToolArgumentPreviews:
+    """Bounded provisional previews of values the canonical XML parser buffers."""
+
+    def __init__(self, fields_by_tool):
+        self.fields_by_tool = fields_by_tool
+        self._slots = {}
+        self._pending = {}
+        self._published = set()
+
+    def _clear(self, index, name):
+        if index in self._published:
+            self._pending[index] = {"index": index, "name": name, "text": ""}
+        else:
+            self._pending.pop(index, None)
+
+    def observe(self, index, name, fragment, committed):
+        fields = self.fields_by_tool.get(name)
+        if not fields or not 0 <= index < _TOOL_PREVIEW_CALLS:
+            return
+        slot = self._slots.get(index)
+        # The XML lexer emits complete marker events. A parameter name can
+        # still straddle arbitrarily many subsequent text events.
+        if fragment == "<parameter=":
+            self._clear(index, name)
+            self._slots[index] = _ToolPreviewSlot(name)
+            return
+        if slot is None or slot.name != name:
+            return
+        if fragment == "</parameter>":
+            # Keep the last preview until canonical data or the end of the
+            # call arrives. The parser can still buffer a closed last field.
+            slot.parameter = slot.field = None
+            return
+        start = 0
+        if slot.parameter is not None:
+            limit = _TOOL_PREVIEW_KEY_CHARACTERS - len(slot.parameter)
+            close = fragment.find(">", 0, limit + 1)
+            if close < 0 and len(fragment) > limit:
+                slot.parameter = None
+                return
+            if close < 0:
+                slot.parameter += fragment
+                return
+            slot.parameter += fragment[:close]
+            start = close + 1
+            if slot.parameter in fields:
+                slot.field = slot.parameter
+                field = json.dumps(slot.field, ensure_ascii=False) + ": "
+                # Preserve already emitted fields when there is room for a
+                # useful preview. Never copy a large existing argument.
+                slot.prefix = (
+                    committed
+                    if len(committed) < _TOOL_PREVIEW_CHARACTERS // 2
+                    and committed.endswith(field)
+                    else "{" + field
+                )
+            slot.parameter = None
+        if slot.field is None:
+            return
+        remaining = _TOOL_PREVIEW_CHARACTERS - len(slot.prefix) - len(slot.value)
+        if remaining <= 0 or start >= len(fragment):
+            return
+        if not slot.value:
+            while start < len(fragment) and fragment[start] in " \t\r\n":
+                start += 1
+            if start == len(fragment):
+                return
+            if fragment[start] not in fields[slot.field]:
+                slot.field = None
+                return
+        slot.value += fragment[start : start + remaining]
+        self._pending[index] = {
+            "index": index, "name": name, "text": slot.prefix + slot.value
+        }
+
+    def close(self, index):
+        slot = self._slots.pop(index, None)
+        if slot is not None:
+            self._clear(index, slot.name)
+
+    def publish(self):
+        if not self._pending:
+            return None
+        rows = list(self._pending.values())
+        self._pending.clear()
+        for row in rows:
+            if row["text"]:
+                self._published.add(row["index"])
+            else:
+                self._published.discard(row["index"])
+        return rows
+
+
+def tool_argument_preview_usage(parser, request):
+    """Attach ephemeral tool previews only to the pinned Qwen3 XML parser."""
+    adapter = getattr(parser, "tool_parser", None)
+    tool = getattr(adapter, "_parser_engine", None)
+    if getattr(getattr(tool, "parser_engine_config", None), "name", None) != "qwen3":
+        return None
+    fields_by_tool = {}
+    for spec in request.tools or ():
+        function = getattr(spec, "function", None)
+        parameters = getattr(function, "parameters", None)
+        properties = parameters.get("properties") if isinstance(parameters, dict) else None
+        if not isinstance(properties, dict):
+            continue
+        fields = {}
+        for name, schema in properties.items():
+            kind = schema.get("type") if isinstance(schema, dict) else None
+            kinds = kind if isinstance(kind, list) else (kind,)
+            openers = ("[" if "array" in kinds else "") + ("{" if "object" in kinds else "")
+            if openers:
+                fields[name] = openers
+        if fields:
+            fields_by_tool[function.name] = fields
+    if not fields_by_tool:
+        return None
+    tracker = ToolArgumentPreviews(fields_by_tool)
+    tool._qwen_tool_argument_previews = tracker
+    return tracker
 
 
 def prefix_render_params(conversation, kwargs):

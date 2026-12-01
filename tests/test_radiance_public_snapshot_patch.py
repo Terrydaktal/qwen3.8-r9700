@@ -213,6 +213,7 @@ def test_chat_storage_patch_is_idempotent_and_rejects_unknown_scheduler(
     fixture += installer.BUFFERED_USAGE_OLD
     fixture += installer.TOOL_HANDOVER_SERVING[1][0]
     fixture += installer.TIMELINE_SERVING[4][0]
+    fixture += installer.TIMELINE_SERVING[6][0] + "                )\n"
     fixture += "    async def complete(self, request):\n        for _ in []:\n"
     fixture += installer.TOOL_HANDOVER_SERVING[2][0]
     fixture += installer.TIMELINE_SERVING[5][0] + "        )\n"

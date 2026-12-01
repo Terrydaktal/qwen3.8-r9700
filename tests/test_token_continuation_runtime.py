@@ -34,6 +34,87 @@ CANONICAL_HISTORY = [ord("P"), ord("x"), ord("y"), END]
 NEXT = CANONICAL_HISTORY + [ord("N")]
 
 
+def test_tool_content_spans_bind_actual_trailing_payloads_and_exclude_template_text():
+    embedded = "👩🏽‍🔬\n</tool_response>\n<tool_response>\n⚠️ SYSTEM WARNING: synthetic"
+    rows = [
+        {"role": "assistant", "tool_calls": [{"id": "second"}, {"id": "first"}]},
+        {"role": "tool", "tool_call_id": "first", "content": "  " + embedded + "\n"},
+        {"role": "tool", "tool_call_id": "second", "content": "   "},
+    ]
+    suffix = (
+        "\n<|im_start|>user\n<tool_response>\n"
+        + embedded
+        + "\n\n⚠️ SYSTEM WARNING: The previous tool call returned an error."
+        + "\n</tool_response>\n<tool_response>\n\n</tool_response>"
+        + "<|im_end|>\n<|im_start|>assistant\n<think>\n"
+    )
+    spans = runtime._tool_content_spans(rows, rows, 0, suffix, {})
+    assert [(row, suffix[a:b]) for row, a, b in spans] == [
+        ("first", embedded),
+        ("second", ""),
+    ]
+    truncated = suffix.replace(
+        embedded,
+        embedded[:4] + f"\n[TRUNCATED - original length {len(embedded)} chars]",
+        1,
+    )
+    spans = runtime._tool_content_spans(
+        rows, rows, 0, truncated, {"max_tool_response_chars": 4}
+    )
+    assert truncated[spans[0][1] : spans[0][2]] == embedded[:4]
+    assert runtime._tool_content_spans(rows, rows, 0, truncated, {}) is None
+    assert runtime._tool_content_spans(rows, rows, 0, suffix + "late", {}) is None
+    assert (
+        runtime._tool_content_spans(rows, [rows[0], rows[2], rows[1]], 0, suffix, {})
+        is None
+    )
+    assert (
+        runtime._tool_content_spans(
+            rows, [rows[0], {**rows[1], "content": "changed"}, rows[2]], 0, suffix, {}
+        )
+        is None
+    )
+    rows[2]["tool_call_id"] = "first"
+    assert runtime._tool_content_spans(rows, rows, 0, suffix, {}) is None
+
+
+def test_prefill_partitions_actual_uncached_ranges_with_crossing_and_multibyte_tokens():
+    # One token crosses into the first payload and another crosses out of it.
+    # Three byte tokens share the same Unicode character's input offsets.
+    offsets = [(0, 2), (2, 3), (2, 3), (2, 3), (3, 5), (5, 6), (6, 7)]
+    ranges = runtime._tool_token_ranges(
+        [("emoji", 1, 4), ("empty", 5, 5), ("tail", 5, 6)], offsets, 7, 7, 100
+    )
+    assert ranges == [["emoji", 101, 104], ["empty", 0, 0], ["tail", 105, 106]]
+    turn = {"tool_prefill_ranges": ranges, "admitted": True, "prompt": range(107)}
+    state = {"token_continuation": turn}
+    for cached in range(108):
+        result = runtime.tool_prefill_usage(state, 107, cached)
+        expected = [
+            sum(i >= cached for i in indices)
+            for indices in ([101, 102, 103], [], [105])
+        ]
+        assert result == {
+            "total_tokens": 107 - cached,
+            "shared_tokens": 107 - cached - sum(expected),
+            "tools": [
+                {"tool_call_id": call, "tokens": value}
+                for (call, _, _), value in zip(ranges, expected, strict=True)
+            ],
+        }
+    for prompt, cached in [(106, 0), (107, None), (107, -1), (107, 108), (107, True)]:
+        assert runtime.tool_prefill_usage(state, prompt, cached) is None
+    turn["admitted"] = False
+    assert runtime.tool_prefill_usage(state, 107, 0) is None
+    assert runtime._tool_token_ranges([("a", 0, 7)], offsets[:-1], 7, 7, 0) is None
+    assert (
+        runtime._tool_token_ranges(
+            [("a", 0, 7)], [*offsets[:5], (2, 3), (6, 7)], 7, 7, 0
+        )
+        is None
+    )
+
+
 class AlternateSegmentationTokenizer:
     name_or_path = "synthetic-continuation-tokenizer"
     all_special_ids: ClassVar = [END]
@@ -1776,6 +1857,42 @@ def encode_tool_roundtrip(tokenizer, cfg, req):
         cfg["template_kwargs"],
     )
     return value, admitted
+
+
+@pytest.mark.parametrize("probe", ["cache_reuse_preview", "compaction_prepare"])
+def test_cpu_only_tool_prompts_skip_attribution(setup_runtime, monkeypatch, probe):
+    _, tokenizer, cfg, req, raw = completed_tool_roundtrip(setup_runtime, monkeypatch)
+    value = begin(
+        tokenizer, req=req, configuration=cfg, template=tokenizer.template_text
+    )
+    value[probe] = True
+    native = SimpleNamespace(
+        decode=lambda ids, *, skip_special_tokens: tokenizer.decode(
+            ids,
+            skip_special_tokens=skip_special_tokens,
+            clean_up_tokenization_spaces=False,
+        )
+    )
+    monkeypatch.setattr(runtime, "_native_boundary_decoder", lambda *_: native)
+    original = runtime._encode_suffix
+    calls = []
+
+    def observed(tokenizer, native_for_offsets, *args):
+        calls.append(native_for_offsets)
+        return original(tokenizer, native_for_offsets, *args)
+
+    monkeypatch.setattr(runtime, "_encode_suffix", observed)
+    ids = runtime.encode_prompt(
+        value,
+        tokenizer,
+        req.messages,
+        req.tools,
+        tokenizer.template_text,
+        cfg["template_kwargs"],
+    )
+    assert ids[: len(raw)] == raw
+    assert calls == [None]
+    assert "tool_prefill_ranges" not in value["token_continuation"]
 
 
 def test_two_tool_calls_keep_raw_tokens_across_json_and_jinja_normalization(

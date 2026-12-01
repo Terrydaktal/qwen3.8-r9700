@@ -10,6 +10,7 @@ GPU_WORKER_SHA256 = "50134ca3a147f5470e556437cbd40a13ea05b098efbac6553d5ea2f3e5f
 V028_STREAMING_CHAT_SHA256 = "a2440b6b76ad87de86bcf6fc7061ad5d02ab67c1c3c89ca7de3eeb29aa12aa2f"
 V028_ENGINE_CORE_SHA256 = "f4b1e07b6d91fac1549bc74a5c804e5a88793d663b5dc045c9e455db6550f5ad"
 V028_GPU_WORKER_SHA256 = "5e8faf3e00649289c81c2917dd4557a80b0b351c33295d8e0c4b204a304e6552"
+V028_STREAMING_PARSER_SHA256 = "d00aba98ad26a2593e022a1faf5d048348d892822f75be40d19cf1dd522570f2"
 ASYNC_LLM_SHA256 = "bceed0b3f5f0c834fef79525f2462a092f082390f0070526280abc95945837dd"
 TIMELINE_IMPORT = (
     "logger = init_logger(__name__)\n",
@@ -56,6 +57,176 @@ TIMELINE_SERVING = (
         "        request_timeline.prefix_full_choices(choices)\n"
         "        response = ChatCompletionResponse(\n",
     ),
+    (
+        "                final_usage_chunk = ChatCompletionStreamResponse(\n",
+        "                request_timeline.tool_prefill_usage(final_usage, num_cached_tokens)\n"
+        "                final_usage_chunk = ChatCompletionStreamResponse(\n",
+    ),
+)
+EARLY_TOOL_PREFILL_SERVING = (
+    (
+        "        last_res: RequestOutput | None = None\n",
+        (
+            "        prefill_breakdown = None\n"
+            "        last_res: RequestOutput | None = None\n"
+        ),
+    ),
+    (
+        "                    num_cache_creation_tokens = res.num_cache_creation_tokens\n",
+        (
+            "                    num_cache_creation_tokens = res.num_cache_creation_tokens\n"
+            "                    if include_usage and self.enable_prompt_tokens_details:\n"
+            "                        prefill_breakdown = request_timeline.tool_prefill_breakdown(\n"
+            "                            num_prompt_tokens, num_cached_tokens\n"
+            "                        )\n"
+        ),
+    ),
+    (
+        (
+            "                        # if continuous usage stats are requested, add it\n"
+            "                        if include_continuous_usage:\n"
+        ),
+        (
+            "                        # The initial engine result establishes the cached prefix.\n"
+            "                        if include_continuous_usage or prefill_breakdown is not None:\n"
+        ),
+    ),
+    (
+        (
+            "\n                        data = chunk.model_dump_json(exclude_unset=True)\n"
+            '                        yield f"data: {data}\\n\\n"\n'
+        ),
+        (
+            "\n                        if prefill_breakdown is not None:\n"
+            "                            chunk.usage.prompt_tokens_details = _make_prompt_tokens_details(\n"
+            "                                self.enable_prompt_tokens_details, num_cached_tokens,\n"
+            "                                num_cache_creation_tokens, mm_token_counts\n"
+            "                            )\n"
+            "                            chunk.usage.qwen_tool_prefill = prefill_breakdown\n\n"
+            "                        data = chunk.model_dump_json(exclude_unset=True)\n"
+            '                        yield f"data: {data}\\n\\n"\n'
+        ),
+    ),
+    (
+        TIMELINE_SERVING[-1][1],
+        (
+            "                if prefill_breakdown is None:\n"
+            "                    request_timeline.tool_prefill_usage(final_usage, num_cached_tokens)\n"
+            "                else:\n"
+            "                    final_usage.qwen_tool_prefill = prefill_breakdown\n"
+            "                final_usage_chunk = ChatCompletionStreamResponse(\n"
+        ),
+    ),
+)
+V028_REASONING_USAGE_SERVING = (
+    (
+        "        self._include_reasoning_tokens_details = bool(reasoning_parser)\n",
+        "        self._include_reasoning_tokens_details = False\n",
+    ),
+    (
+        (
+            "                    if parser is not None:\n"
+            "                        generated_token_ids[i].extend(output.token_ids)\n"
+        ),
+        (
+            "                    if self._include_reasoning_tokens_details and parser is not None:\n"
+            "                        generated_token_ids[i].extend(output.token_ids)\n"
+        ),
+    ),
+    (
+        "                total_reasoning_tokens += parser.count_reasoning_tokens(token_ids)\n",
+        (
+            "                if self._include_reasoning_tokens_details:\n"
+            "                    total_reasoning_tokens += parser.count_reasoning_tokens(token_ids)\n"
+        ),
+    ),
+)
+V028_GENERATED_BLOCK_SERVING = (
+    (
+        "        last_res: RequestOutput | None = None\n",
+        "        generated_blocks = (\n"
+        "            request_timeline.generated_block_usage(parsers[0], request)\n"
+        "            if include_continuous_usage and num_choices == 1\n"
+        "            else None\n"
+        "        )\n"
+        "        last_res: RequestOutput | None = None\n",
+    ),
+    (
+        "                    data = chunk.model_dump_json(exclude_unset=True)\n"
+        "                    request_timeline.first_api_content(choice_data.delta)\n",
+        "                    if generated_blocks is not None:\n"
+        "                        blocks = generated_blocks.publish(\n"
+        "                            choice_data.delta, output.token_ids, output.text,\n"
+        "                            finished=output.finish_reason is not None,\n"
+        "                        )\n"
+        "                        if blocks is not None:\n"
+        "                            chunk.usage.qwen_generated_blocks = blocks\n"
+        "                    data = chunk.model_dump_json(exclude_unset=True)\n"
+        "                    request_timeline.first_api_content(choice_data.delta)\n",
+    ),
+    (
+        "                final_usage_chunk = ChatCompletionStreamResponse(\n",
+        "                if generated_blocks is not None and generated_blocks.published:\n"
+        "                    final_usage.qwen_generated_blocks = generated_blocks.published\n"
+        "                final_usage_chunk = ChatCompletionStreamResponse(\n",
+    ),
+)
+V028_GENERATED_BLOCK_STOPPED = (
+    (
+        "                            choice_data.delta, output.token_ids, output.text,\n"
+        "                            finished=output.finish_reason is not None,\n",
+        "                            choice_data.delta, output.token_ids, output.text,\n"
+        "                            finished=output.finish_reason is not None,\n"
+        "                            stopped=output.finish_reason == \"stop\",\n",
+    ),
+)
+V028_TOOL_ARGUMENT_PREVIEW_SERVING = (
+    (
+        "        last_res: RequestOutput | None = None\n",
+        "        tool_argument_previews = (\n"
+        "            request_timeline.tool_argument_preview_usage(parsers[0], request)\n"
+        "            if include_continuous_usage and num_choices == 1\n"
+        "            else None\n"
+        "        )\n"
+        "        last_res: RequestOutput | None = None\n",
+    ),
+    (
+        "                    data = chunk.model_dump_json(exclude_unset=True)\n"
+        "                    request_timeline.first_api_content(choice_data.delta)\n",
+        "                    if tool_argument_previews is not None:\n"
+        "                        previews = tool_argument_previews.publish()\n"
+        "                        if previews is not None:\n"
+        "                            chunk.usage.qwen_tool_argument_previews = previews\n"
+        "                    data = chunk.model_dump_json(exclude_unset=True)\n"
+        "                    request_timeline.first_api_content(choice_data.delta)\n",
+    ),
+)
+V028_TOOL_ARGUMENT_PREVIEW_PARSER_SHA256 = (
+    "ede5cb1195444f3a3e076adcd42a4a1504224c06a727ac25699a6009da95b49e"
+)
+V028_TOOL_ARGUMENT_PREVIEW_PARSER = (
+    (
+        "    def _handle_tool_end(\n",
+        "        previews = getattr(self, \"_qwen_tool_argument_previews\", None)\n"
+        "        if previews is not None and slot.name_sent and event.value:\n"
+        "            previews.observe(idx, slot.name, event.value, slot.streamed_json)\n"
+        "\n"
+        "    def _handle_tool_end(\n",
+    ),
+    (
+        "        remaining = self._flush_arg_converter(idx)\n",
+        "        previews = getattr(self, \"_qwen_tool_argument_previews\", None)\n"
+        "        if previews is not None:\n"
+        "            previews.close(idx)\n"
+        "        remaining = self._flush_arg_converter(idx)\n",
+    ),
+)
+V028_GENERATED_BLOCK_PARSER = (
+    "    def _record_reasoning_tokens(self, events: Sequence[SemanticEvent]) -> None:\n",
+    "    def _record_reasoning_tokens(self, events: Sequence[SemanticEvent]) -> None:\n"
+    "        generated_blocks = getattr(self, \"_qwen_generated_blocks\", None)\n"
+    "        if generated_blocks is not None:\n"
+    "            generated_blocks.observe_events(self._qwen_generated_block_kind, events)\n",
 )
 HF_PREFIX_SHA256 = "b0e83d95fc0aca6e248e28aa727d795bd74da681296634b15a0a0cf68a9feb48"
 HF_PREFIX_V1_HOOKS = (
@@ -283,8 +454,6 @@ PRIORITY_CORE = (
         "                    or getattr(self.scheduler, 'priority_hold', None) is not None):\n",
     ),
 )
-
-
 CACHE_PREVIEW_CORE = (
     (
         "    def execute_dummy_batch(self):\n",
@@ -357,7 +526,16 @@ def stream_buffered_tool_usage(text: str) -> str:
         "        conversation, engine_inputs = result\n"
         "        engine_inputs = request_timeline.prefix_rendered(self, engine_inputs)\n",
     )
-    for old, new in reversed(TIMELINE_SERVING):
+    v028_hooks = EARLY_TOOL_PREFILL_SERVING + V028_REASONING_USAGE_SERVING
+    block_hooks = (
+        V028_GENERATED_BLOCK_SERVING
+        + V028_GENERATED_BLOCK_STOPPED
+        + V028_TOOL_ARGUMENT_PREVIEW_SERVING
+    )
+    for old, new in reversed(block_hooks):
+        if text.count(new) == 1:
+            text = text.replace(new, old)
+    for old, new in reversed(TIMELINE_SERVING + v028_hooks):
         if text.count(new) == 1:
             text = text.replace(new, old)
     # Older authenticated packages already carry the timing-only render hook.
@@ -373,18 +551,41 @@ def stream_buffered_tool_usage(text: str) -> str:
         original = text.replace(BUFFERED_USAGE_NEW, BUFFERED_USAGE_OLD)
     else:
         original = text
-    if (
-        hashlib.sha256(original.encode()).hexdigest()
-        not in (STREAMING_CHAT_SHA256, V028_STREAMING_CHAT_SHA256)
-        or original.count(BUFFERED_USAGE_OLD) != 1
-    ):
+    digest = hashlib.sha256(original.encode()).hexdigest()
+    if digest not in (STREAMING_CHAT_SHA256, V028_STREAMING_CHAT_SHA256) or original.count(
+        BUFFERED_USAGE_OLD
+    ) != 1:
         raise ValueError("buffered usage chat serving source differs from the pinned runtime")
-    return apply_replacements(
+    updated = apply_replacements(
         apply_replacements(
             original.replace(BUFFERED_USAGE_OLD, BUFFERED_USAGE_NEW), TOOL_HANDOVER_SERVING
         ),
         TIMELINE_SERVING,
     )
+    if digest == V028_STREAMING_CHAT_SHA256:
+        updated = apply_replacements(updated, v028_hooks)
+        updated = apply_replacements(updated, block_hooks)
+    return updated
+
+
+def observe_generated_block_parser(text: str) -> str:
+    """Read the semantic events the pinned parser already produces."""
+    old, new = V028_GENERATED_BLOCK_PARSER
+    original = text.replace(new, old) if text.count(new) == 1 else text
+    if hashlib.sha256(original.encode()).hexdigest() != V028_STREAMING_PARSER_SHA256:
+        raise ValueError("generated block parser source differs from the pinned runtime")
+    return apply_replacements(original, (V028_GENERATED_BLOCK_PARSER,))
+
+
+def observe_tool_argument_preview_parser(text: str) -> str:
+    """Publish bounded display previews without modifying tool argument deltas."""
+    original = text
+    for old, new in reversed(V028_TOOL_ARGUMENT_PREVIEW_PARSER):
+        if original.count(new) == 1:
+            original = original.replace(new, old)
+    if hashlib.sha256(original.encode()).hexdigest() != V028_TOOL_ARGUMENT_PREVIEW_PARSER_SHA256:
+        raise ValueError("tool argument preview parser source differs from the pinned runtime")
+    return apply_replacements(original, V028_TOOL_ARGUMENT_PREVIEW_PARSER)
 
 
 def request_timeline_async(text: str) -> str:
@@ -604,11 +805,20 @@ def transformed_sources(
     )
     if registration not in factory_text:
         factory_text += registration
+    serving_text = stream_buffered_tool_usage(serving.read_text())
+    parser_sources = {}
+    if "request_timeline.generated_block_usage(" in serving_text:
+        parser = package_root / "vllm/parser/engine/streaming_parser_engine.py"
+        parser_sources[parser] = observe_generated_block_parser(parser.read_text())
+    if "request_timeline.tool_argument_preview_usage(" in serving_text:
+        parser = package_root / "vllm/parser/engine/parser_engine.py"
+        parser_sources[parser] = observe_tool_argument_preview_parser(parser.read_text())
     return {
+        **parser_sources,
         scheduler: text,
         factory: factory_text,
         mamba: retain_settled_mamba_tail(mamba.read_text()),
-        serving: stream_buffered_tool_usage(serving.read_text()),
+        serving: serving_text,
         async_llm: request_timeline_async(async_llm.read_text()),
         renderer: prefix_renderer(renderer.read_text()),
         output: add_fair_output(output.read_text()),

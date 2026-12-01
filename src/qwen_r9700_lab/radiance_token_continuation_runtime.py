@@ -677,6 +677,171 @@ def _authenticate_render_tokenizer(turn, backend):
     return True
 
 
+def _tool_content_spans(messages, conversation, assistant_index, suffix, kwargs):
+    """Verify the pinned template's trailing tool batch against the actual suffix."""
+    if len(messages) != len(conversation) or not suffix.startswith(
+        "\n<|im_start|>user"
+    ):
+        return None
+    calls = _get(messages[assistant_index], "tool_calls") or ()
+    count = len(messages) - assistant_index - 1
+    if not 0 < count == len(calls) <= 64:
+        return None
+    ids = [_get(call, "id") for call in calls]
+    if any(not isinstance(i, str) or not 0 < len(i) <= 256 for i in ids):
+        return None
+    pending = set(ids)
+    if len(pending) != count:
+        return None
+    cursor = len("\n<|im_start|>user")
+    opening = "\n<tool_response>\n"
+    closing = "\n</tool_response>"
+    ranges = []
+    for index in range(assistant_index + 1, len(messages)):
+        source, parsed = messages[index], conversation[index]
+        call_id = _get(source, "tool_call_id")
+        if (
+            _get(source, "role") != "tool"
+            or _get(parsed, "role") != "tool"
+            or not isinstance(call_id, str)
+            or call_id not in pending
+            or _get(parsed, "tool_call_id") != call_id
+            or not suffix.startswith(opening, cursor)
+        ):
+            return None
+        pending.remove(call_id)
+        content = _get(source, "content")
+        if isinstance(content, list):
+            if not all(
+                _get(part, "type") == "text" and isinstance(_get(part, "text"), str)
+                for part in content
+            ):
+                return None
+            # The OpenAI string-format parser joins text parts with newlines.
+            content = "\n".join(_get(part, "text") for part in content)
+        if not isinstance(content, str) or _get(parsed, "content") != content:
+            return None
+        content = content.strip()
+        limit = kwargs.get("max_tool_response_chars", 0)
+        if type(limit) is not int:
+            return None
+        retained = len(content)
+        if kwargs.get("tool_call_format", "xml") != "json" and 0 < limit < retained:
+            retained = limit
+        start = cursor + len(opening)
+        if not suffix.startswith(content[:retained], start):
+            return None
+        cursor = start + retained
+        ranges.append((call_id, start, cursor))
+        if retained != len(content):
+            marker = f"\n[TRUNCATED - original length {len(content)} chars]"
+            if not suffix.startswith(marker, cursor):
+                return None
+            cursor += len(marker)
+        if suffix.startswith("\n\n⚠️ SYSTEM WARNING: ", cursor):
+            cursor = suffix.find("\n", cursor + 2)
+        if cursor < 0 or not suffix.startswith(closing, cursor):
+            return None
+        cursor += len(closing)
+    header = "<|im_end|>\n<|im_start|>assistant\n"
+    if not suffix.startswith(header, cursor) or suffix[cursor + len(header) :] not in (
+        "<think>\n",
+        "<think>\n\n</think>\n\n",
+    ):
+        return None
+    return ranges
+
+
+def _tool_token_ranges(spans, offsets, count, characters, base):
+    """Convert whole-content offsets to absolute ranges; crossing tokens are shared."""
+    if len(offsets) != count:
+        return None
+    index = 0
+    ranges = [[call_id, 0, 0] for call_id, _, _ in spans]
+    previous_start = previous_end = 0
+    for position, (start, end) in enumerate(offsets, base):
+        # Split UTF-8 code points may occur in several consecutive tokens with
+        # overlapping character offsets. Each such token was actually processed.
+        if not (
+            previous_start <= start <= previous_end <= end <= characters and start < end
+        ):
+            return None
+        previous_start, previous_end = start, end
+        while index < len(spans) and spans[index][2] <= start:
+            index += 1
+        if index < len(spans) and spans[index][1] <= start and end <= spans[index][2]:
+            row = ranges[index]
+            if row[1] == row[2]:
+                row[1] = position
+            row[2] = position + 1
+    return ranges if previous_end == characters else None
+
+
+def _encode_suffix(tokenizer, native, turn, conversation, previous, suffix, kwargs):
+    cls = type(tokenizer)
+    if (
+        native is not None
+        and getattr(tokenizer, "split_special_tokens", None) is False
+        and getattr(tokenizer.encode, "__func__", None) is cls.encode
+        and cls.encode.__module__ == "vllm.tokenizers.hf"
+        and cls.encode.__qualname__
+        == "maybe_make_thread_pool.<locals>.TokenizerPool.encode"
+        and cls.__call__.__qualname__
+        == "maybe_make_thread_pool.<locals>.TokenizerPool.__call__"
+    ):
+        spans = _tool_content_spans(
+            turn["messages"], conversation, previous.message_count, suffix, kwargs
+        )
+        if spans:
+            # This pool's encode and __call__ borrow the same underlying HF
+            # tokenizer and run the same _encode_plus. The native encoding
+            # already contains offsets; read them before discarding the batch.
+            batch = tokenizer(
+                suffix,
+                add_special_tokens=False,
+                return_attention_mask=False,
+                return_token_type_ids=False,
+            )
+            ids = batch["input_ids"]
+            try:
+                ranges = _tool_token_ranges(
+                    spans,
+                    batch.encodings[0].offsets,
+                    len(ids),
+                    len(suffix),
+                    len(previous.tokens),
+                )
+            except (AttributeError, IndexError, TypeError, ValueError):
+                ranges = None
+            return ids, ranges
+    return tokenizer.encode(suffix, add_special_tokens=False), None
+
+
+def tool_prefill_usage(state, prompt_tokens, cached_tokens):
+    """Partition the admitted request's actual uncached suffix using the engine count."""
+    turn = (state or {}).get("token_continuation") or {}
+    ranges = turn.get("tool_prefill_ranges")
+    if (
+        not ranges
+        or not turn.get("admitted")
+        or type(prompt_tokens) is not int
+        or prompt_tokens != len(turn["prompt"])
+        or type(cached_tokens) is not int
+        or not 0 <= cached_tokens <= prompt_tokens
+    ):
+        return None
+    total = prompt_tokens - cached_tokens
+    tools = [
+        {"tool_call_id": call_id, "tokens": max(0, end - max(start, cached_tokens))}
+        for call_id, start, end in ranges
+    ]
+    return {
+        "total_tokens": total,
+        "shared_tokens": total - sum(row["tokens"] for row in tools),
+        "tools": tools,
+    }
+
+
 def encode_prompt(
     state, tokenizer, conversation, tools, text_template, resolved_kwargs
 ):
@@ -689,6 +854,7 @@ def encode_prompt(
     turn = (state or {}).get("token_continuation")
     if turn is None:
         return None
+    turn.pop("tool_prefill_ranges", None)
     try:
         if not turn["template_supported"] or tokenizer is not turn["tokenizer"]:
             _report(state, "incremental_unsupported_tokenizer_or_template")
@@ -781,7 +947,17 @@ def encode_prompt(
                 _report(state, reason)
                 return None
         suffix_text = rendered_text[length:]
-        suffix = tokenizer.encode(suffix_text, add_special_tokens=False)
+        suffix, tool_ranges = _encode_suffix(
+            tokenizer,
+            None
+            if state.get("cache_reuse_preview") or state.get("compaction_prepare")
+            else native,
+            turn,
+            conversation,
+            previous,
+            suffix_text,
+            kwargs,
+        )
         if _decode(tokenizer, suffix) != suffix_text:
             _report(state, "nonlossless_text_roundtrip")
             return None
@@ -819,6 +995,8 @@ def encode_prompt(
             return None
         turn["incremental_prompt"] = proposal.tokens
         turn["incremental_previous"] = previous
+        if tool_ranges:
+            turn["tool_prefill_ranges"] = tool_ranges
         _report(
             state,
             "rendered_assistant_prefix_preserved"
@@ -1175,7 +1353,7 @@ async def prepare_compaction(serving, request, instruction, context_window):
         and len(value) == 64
         and all(character in "0123456789abcdef" for character in value)
     }
-    state = {"identities": identities, "observed": set()}
+    state = {"identities": identities, "observed": set(), "compaction_prepare": True}
     context_token = timeline._request.set(state)
     turn = None
     try:
@@ -1195,6 +1373,7 @@ async def prepare_compaction(serving, request, instruction, context_window):
             for name in (
                 "incremental_prompt",
                 "incremental_previous",
+                "tool_prefill_ranges",
             ):
                 turn.pop(name, None)
             result = await serving.render_chat_request(render_request)
