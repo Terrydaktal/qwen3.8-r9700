@@ -65,21 +65,39 @@
       "native": "Concurrent sessions and preemption"
     },
     {
+      "id": "SERVE-ADMISSION-01",
+      "contract": "Qwen3.8 lifecycle operations reserve idle admission before flushing snapshots and sending TERM. An in-flight request or answer lease prevents acquisition. A failed preparation reopens the same instance.",
+      "sources": [
+        "scripts/pi_model_backend.py",
+        "src/qwen_r9700_lab/radiance_backend.py",
+        "src/qwen_r9700_lab/radiance_admission.py",
+        "src/qwen_r9700_lab/radiance_request_timeline.py",
+        "runtime/radiance/patch_chat_snapshot.py"
+      ],
+      "tests": [
+        "tests/test_pi_model_backend.py",
+        "tests/test_radiance_admission.py",
+        "tests/test_radiance_backend.py",
+        "tests/test_radiance_public_snapshot_patch.py"
+      ],
+      "native": "CPU checks use the production ASGI wrapper and host control client over a temporary Unix socket. The test engine and shutdown are synthetic."
+    },
+    {
       "id": "PI-01",
       "contract": "Validated compaction, preserved editor/history state and fresh streamed context accounting; never revive pre-compaction usage before measured prompt usage arrives.",
       "sources": [
-        "integrations/pi/qwen-radiance-compaction.mjs",
-        "scripts/patch-pi-precontinuation-compaction",
-        "scripts/patch-pi-project-history",
-        "scripts/patch-pi-internal-guard-retry"
+        "pi-client/integrations/pi/qwen-radiance-compaction.mjs",
+        "pi-client/scripts/patch-pi-precontinuation-compaction",
+        "pi-client/scripts/patch-pi-project-history",
+        "pi-client/scripts/patch-pi-internal-guard-retry"
       ],
       "tests": [
         "tests/test_patch_pi_precontinuation_compaction.py",
         "tests/test_patch_pi_project_history.py",
-        "tests/test_pi_context_usage.mjs",
-        "tests/test_pi_footer.mjs",
-        "tests/test_pi_streaming_usage.mjs",
-        "tests/test_radiance_compaction_sdk.mjs",
+        "pi-client/tests/test_pi_context_usage.mjs",
+        "pi-client/tests/test_pi_footer.mjs",
+        "pi-client/tests/test_pi_streaming_usage.mjs",
+        "pi-client/tests/test_radiance_compaction_sdk.mjs",
         "tests/test_patch_pi_internal_guard_retry.py"
       ],
       "native": "Pinned Pi SDK synthetic stream/compaction and footer integration; fresh measured counts verified before message_end, invalid partials rejected, completion/reset/new-session boundaries checked. No backend inference required."
@@ -90,8 +108,8 @@
       "sources": [
         "src/qwen_r9700_lab/radiance_cache_residency.py",
         "src/qwen_r9700_lab/radiance_error_report.py",
-        "integrations/pi/qwen-radiance-errors.mjs",
-        "integrations/pi/qwen-transport-diagnostics.mjs",
+        "pi-client/integrations/pi/qwen-radiance-errors.mjs",
+        "pi-client/integrations/pi/qwen-transport-diagnostics.mjs",
         "src/qwen_r9700_lab/radiance_cache_telemetry.py",
         "src/qwen_r9700_lab/radiance_request_timeline.py",
         "tools/analyze_cache_job_telemetry.py"
@@ -102,8 +120,8 @@
         "tests/test_radiance_memory.py",
         "tests/test_radiance_errors.mjs",
         "tests/test_radiance_errors_sdk.mjs",
-        "tests/test_transport_diagnostics.mjs",
-        "tests/test_transport_diagnostics_sdk.mjs",
+        "pi-client/tests/test_transport_diagnostics.mjs",
+        "pi-client/tests/test_transport_diagnostics_sdk.mjs",
         "tests/test_cache_job_telemetry.py",
         "tests/test_first_work_timeline.py",
         "tests/test_request_timing_context.py",
@@ -112,6 +130,20 @@
         "tests/test_first_output_telemetry_analysis.py"
       ],
       "native": "Telemetry correlation under load"
+    },
+    {
+      "id": "PREFILL-UI-01",
+      "contract": "Pi shows measured prefill progress from its own response stream when scheduler stats omit its request ID. Scheduler-only metrics require an exact match.",
+      "sources": [
+        "pi-client/integrations/pi/qwen4-telemetry.mjs",
+        "pi-client/integrations/pi/qwen-transport-diagnostics.mjs",
+        "pi-client/scripts/pi_radiance_provider_patch.py"
+      ],
+      "tests": [
+        "pi-client/tests/test_qwen4_telemetry.mjs",
+        "pi-client/tests/test_transport_diagnostics_sdk.mjs"
+      ],
+      "native": "Offline fixtures cover legacy streamed counters through the installed SDK and reject unrelated scheduler rows. Live GPU verification requires a compatible worker."
     },
     {
       "id": "HEAD-01",
@@ -272,6 +304,45 @@
         "tests/test_qualified_speed_release.py"
       ],
       "native": "7 October 2026: running API/model processes report THP_enabled=0; five synthetic API smoke requests and installed-source binding checks passed. Evidence: benchmarks/results/process-wide-thp-deployment-20261007.json. This verifies startup/deployment, not elimination of all queue evictions or 500ms rounds; matched long-round/event evidence remains required."
+    },
+    {
+      "id": "QWEN4-DRAFT-RESTORE-01",
+      "contract": "Restore a checkpoint's verified DFlash2 window after restarting the worker. Bound companion storage, preserve existing snapshots, and use an affordable earlier checkpoint to rebuild the draft window when a sampled request has no valid companion.",
+      "sources": [
+        "runtime/radiance/qwen4-native/draft-window-disk.patch"
+      ],
+      "tests": [
+        "runtime/radiance/qwen4-native/draft-window-disk.patch",
+        "experiments/radiance-public/qualify_qwen4_draft_sidecars.py"
+      ],
+      "native": "Four host test suites and both R9700 restart tests passed. Evidence: benchmarks/results/qwen4-draft-window-disk-20261210.json."
+    },
+    {
+      "id": "MODEL-PROMOTION-01",
+      "contract": "Validate CPU and hardware evidence independently against the exact candidate build, Pi profile, model and device. Bind mandatory assertions to hashed artifacts and check numerical thresholds against the predeclared budgets.",
+      "sources": [
+        "tools/check_pi_model_promotion.py",
+        "runtime/radiance/qwen4-native/README.md"
+      ],
+      "tests": [
+        "tests/test_pi_model_promotion.py"
+      ],
+      "native": "Promotion requires measured disk restore parity, model residency through a tool exceeding five minutes, matched stock arithmetic and throughput comparisons, and the complete native workload and lifecycle qualification of the exact candidate pair."
+    },
+    {
+      "id": "CHAT-STORE-01",
+      "contract": "Persistent manifests, verified migration, shared storage, free-space reserve and isolated deletion",
+      "sources": [
+        "runtime/radiance/qwen4-native/chat-snapshots.patch",
+        "src/qwen_r9700_lab/kv_snapshot.py",
+        "src/qwen_r9700_lab/kv_cache_store.py"
+      ],
+      "tests": [
+        "tests/test_kv_snapshot.py",
+        "tests/test_kv_cache.py",
+        "tests/test_pi_fleet_policy.py"
+      ],
+      "native": "Run kvdisk_test in the production container and confirm disk and RAM recovery after restart. See benchmarks/results/qwen4-uncapped-chat-store-20261217.json."
     }
   ]
 }

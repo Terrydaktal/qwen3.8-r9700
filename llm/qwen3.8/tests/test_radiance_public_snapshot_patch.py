@@ -1,0 +1,1 @@
+../../../tests/test_radiance_public_snapshot_patch.py

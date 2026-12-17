@@ -1,4 +1,17 @@
-# vLLM Coherence
+# Inference
+
+Inference contains the code that runs models on the R9700, the patches that change how they compute and resume requests, and the measurements used to qualify releases.
+
+| Component | Start here | What it owns |
+| --- | --- | --- |
+| Qwen4 | [Native Radiance](radiance/qwen4/) · [2.10.1 build](runtime/radiance/qwen4-native/upstream-2.10.1/README.md) | IQ4R, DFlash2, response checkpoints, per-chat SQLite snapshots and streamed tool arguments |
+| Qwen3.8 | [vLLM and Radiance](radiance/qwen3.8/) · [Build and qualification](docs/BUILDING.md) | MXFP4, speculative decoding, numerical conformance and block snapshots |
+| Shared | [Contracts and release tooling](shared/) | Admission, release pairs, cache inspection and integration checks |
+| Other workers | [Vision and text embeddings](runtime/vision/) | CLIP, OCR, face analysis and sentence embeddings with a separate Python environment |
+
+[aimgr](https://github.com/Terrydaktal/aimgr) routes requests, arbitrates GPU access and provides the cache CLI. [Pi](docs/PI.md) is a client. This repository keeps the launch profiles and tests that connect them to the engines. See [ownership and deployment](docs/RELEASE_LAYOUT.md) for the source layout and [manager integration](docs/INFERENCE_MANAGER.md) for the service boundary.
+
+## Qwen3.8 and the Coherence work
 
 Coherence builds on Radiance and GGZ14's RDNA4 work. Its goal is to preserve the
 quantized model's outputs and committed state across optimized inference,
@@ -39,7 +52,7 @@ Global-512 head's completeness remain open. [Current numerical results](#current
 | Context window | **327,952 total tokens**, including the prompt and generated output |
 | Target model | **Qwen3.8-27B-Uncensored-MXFP4-awq**, with MXFP4 weights |
 | Speculative drafter | **Qwen3.8-27B-DFlash2-FP8**, with up to seven proposed tokens checked in an eight-row target pass (D7 / M8) |
-| Coding agent | **[Pi](https://github.com/earendil-works/pi) 0.84.2**, with Coherence's runtime patches and extensions |
+| Coding agent | **[Pi](https://github.com/earendil-works/pi) 0.84.2**, with runtime patches and extensions from `pi-client` |
 | Serving precision | MXFP4 weights, FP8 activation and KV-cache quantization, with BF16/FP32 arithmetic where specified by the implementation |
 
 [Quick start](#quick-start) · [Pi setup](#pi) · [Benchmarks](#benchmarks)
@@ -127,7 +140,7 @@ cached tokens or an invented explanation for a wait.
 | Cleanup across compactions | A committed compaction supersedes the old generation, retires its snapshots and prevents stale requests from bringing it back. Cleanup failures are reported and retried. The superseded GPU bank is discarded without parking the obsolete generation in RAM. |
 | Inspectable cache storage | The live cache dashboard reads shared telemetry every 100 ms and shows each chat's residency, context coverage, disk size and checkpoint state. Disk inventory refreshes separately. Lifetime disk traffic includes recorded writes from deleted chats; synthetic test chats can be purged. |
 | Project-local history | Model-neutral transcripts live in the workspace's `.pi/sessions`; `--session last` resumes its latest chat. Transcript reuse across models is separate from model-specific KV-cache compatibility. |
-| Searchable original history | `pi_session_search` retrieves bounded excerpts from original JSONL messages, including history removed by compaction. A lean CPU SQLite index keeps word positions and source offsets without another transcript-text copy. The current branch is the default; other project sessions and alternate branches require explicit scope. [Search and storage contract](docs/SESSION_SEARCH.md). |
+| Searchable original history | `pi_session_search` (provided by [`pi-search-tools`](https://github.com/Terrydaktal/pi-search-tools)) retrieves bounded excerpts from original JSONL messages, including history removed by compaction. A lean CPU SQLite index keeps word positions and source offsets without another transcript-text copy. The current branch is the default; other project sessions and alternate branches require explicit scope. [Search and storage contract](https://github.com/Terrydaktal/pi-search-tools/blob/main/docs/SESSION_SEARCH.md). |
 | Persistent plans and planning mode | `manage_task_plan` maintains the objective, step status, relevant files and constraints as structured session state. Pi restores it after compaction without repeated plan-file reads. `/plan` toggles read-only investigation; `/plan execute` resumes implementation. [Commands and limits](docs/PLAN_MODE.md). |
 | Working-state restoration | Compaction restores bounded source evidence, fresh Git state, up to five relevant files and recorded task handles, prioritizing unfinished work. Loaded instructions stay in the system prompt; historical process handles remain unverified. [Restoration contract](docs/COMPACTION_MEMORY.md). |
 | Bounded tool output with retrieval | Large tool results get compact context views while their original available text remains in a SHA-256-verified archive. `rehydrate_tool_result` retrieves line ranges or literal-match excerpts, preserving matches ahead of context under its limits. [Archive and retrieval contract](docs/TOOL_REHYDRATION.md). |
@@ -155,7 +168,7 @@ At a handover, the scheduler tries the highest-priority eligible chat first.
 Within the same priority, requests waiting at least 30 seconds go first, oldest
 first. Otherwise, the chat served least recently goes first. The waiting window
 shows who owns the GPU, and a chat's cached state can be parked in system RAM
-between turns. [Scheduler code](experiments/radiance-public/radiance_fair_scheduler.py)
+between turns. [Scheduler code](runtime/radiance/radiance_fair_scheduler.py)
 · [Pi setup and recovery](docs/PI.md) · [Cache inspection](#cache-inspection)
 
 ## Measurement scope
@@ -689,32 +702,46 @@ backend and starts it if needed.
 ```
 
 Resume the latest conversation in that workspace with `--session last`.
-Use `--reuse-existing` to open Pi while the launcher checks backend readiness
-in the background.
+Use `--no-backend-start` to open Pi while the launcher checks for a running
+backend in the background.
 
 ```sh
-/path/to/vllm-coherence/scripts/pi-remote-qwen-radiance --remote user@gpu-host --reuse-existing --session last
+/path/to/vllm-coherence/scripts/pi-remote-qwen-radiance --remote user@gpu-host --no-backend-start --session last
 ```
 
 ## Pi
 
+Pi setup requires the separate [client checkout](docs/DEVELOPMENT.md#installed-pi-clients).
 The launcher verifies patched Pi 0.84.2, reserves a forwarding port and loads
-Coherence's operating prompt and extensions. Sessions live in the workspace's
+the shared operating prompt and extensions. Sessions live in the workspace's
 `.pi/sessions`. Workspace context-file discovery is disabled.
 
 Use `/compact` to generate and validate a checkpoint, `/priority` to control
 GPU handovers, and `/backend status` to inspect the connection and backend.
-The authenticated launcher's `--reuse-existing` mode opens saved sessions even
+The authenticated launcher's `--no-backend-start` mode opens saved sessions even
 while the backend is offline. [Pi setup and recovery](docs/PI.md)
 
 ## Cache inspection
 
-From a Pi client:
+Run [`aimgr llm cache`](docs/radiance-cache-cli.md) on the desktop to inspect both
+Qwen4 and Qwen3.8. The dashboard uses the shared aimgr tunnel and reads the
+deployed snapshot stores over SSH. Both models can stay unloaded.
 
 ```sh
-qwen-radiance-cache --host gpu-host
-qwen-radiance-cache --host gpu-host show CHAT
-qwen-radiance-cache --host gpu-host audit
+aimgr llm cache
+aimgr llm cache --model qwen4 list
+aimgr llm cache show CHAT
+aimgr llm cache audit
+aimgr llm cache --once --json
+```
+
+For the detailed Qwen3.8 dashboard and audit, use the vLLM subcommand.
+The original `qwen-radiance-cache` command remains available to Pi and scripts.
+
+```sh
+aimgr llm cache vllm --host gpu-host
+aimgr llm cache vllm --host gpu-host show CHAT
+aimgr llm cache vllm --host gpu-host audit
 ```
 
 The inventory distinguishes disk usage, cumulative disk traffic, published token
@@ -736,7 +763,8 @@ uv run --frozen coherence-conformance --help
 python3 tools/check_publication.py
 ```
 
-CPU tests use CPU-only Torch. Native qualification requires an explicit isolated
+CPU tests use CPU-only Torch. The full suite also uses the selected Pi client checkout.
+Native qualification requires an explicit isolated
 GPU run with the lease. Original Pi fixtures stay private; use the synthetic tests
 or your own owner-only fixture. See [coverage and reference scope](docs/VERIFICATION.md).
 
@@ -755,10 +783,11 @@ records its own fixture and worker identities.
 tools/                         Runtime packaging, launch tooling and audits
 releases/                      Versioned archive/image identities and inventories
 src/qwen_r9700_lab/             Conformance, references, logical state and diagnostics
-experiments/radiance-public/    Runtime adapters, HIP kernels and build/probe/replay drivers
+runtime/radiance/               Pinned serving release, runtime adapters and qualified kernels
+experiments/radiance-public/    Build, benchmark, probe and replay drivers
   upstream-correctness/        Attributed upstream backports and component licenses
   rocr-poll-backoff/            CPU idle-wait repair and build recipe
-integrations/pi/               Client lock, operating prompt and extensions
+integrations/pi/               Shared Pi client manifest, prompts and extensions
 scripts/                       Pi installer/patchers and shared cache/telemetry helpers
 configs/profiles/              Finite-precision numerical contracts
 tests/                         Synthetic regressions and negative controls

@@ -1,0 +1,1 @@
+../../../runtime/radiance/update_chat_snapshot_bindings.py

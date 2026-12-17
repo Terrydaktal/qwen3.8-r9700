@@ -1,0 +1,1 @@
+../../../runtime/radiance/optimized_stock_norm.py

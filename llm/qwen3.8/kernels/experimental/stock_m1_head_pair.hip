@@ -1,0 +1,1 @@
+../../../../experiments/radiance-public/stock_m1_head_pair.hip

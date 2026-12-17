@@ -1,0 +1,1 @@
+../../../tools/qwen_release.py

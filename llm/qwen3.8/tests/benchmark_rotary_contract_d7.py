@@ -1,0 +1,1 @@
+../../../experiments/radiance-public/benchmark_rotary_contract_d7.py

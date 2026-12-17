@@ -1,0 +1,1 @@
+../../../experiments/radiance-public/benchmark_compact_target.py

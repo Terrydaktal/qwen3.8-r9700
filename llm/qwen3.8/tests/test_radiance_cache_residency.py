@@ -1,0 +1,1 @@
+../../../tests/test_radiance_cache_residency.py

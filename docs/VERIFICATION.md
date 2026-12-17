@@ -56,7 +56,8 @@ archive extraction and portable command construction. Packaging checks reject
 traversal, symlink substitution, missing artifacts and changed bytes.
 
 `verification/coverage.json` maps the public behavior groups to their implementation
-and test families. It documents native obligations that CPU CI cannot discharge.
+and test families. Paths prefixed with `pi-client/` refer to the selected shared
+checkout. The inventory documents native obligations that CPU CI cannot discharge.
 CPU success is never reported as a new GPU numerical result.
 
 The obsolete pre-Radiance W4 deployment launcher and its deployment-only tests
