@@ -1,0 +1,8 @@
+{
+  "parent_runtime_abi": "3b397b8acee3f63aadfa22db247c46ebe206967b39fdc4dcfb7a6c58474e1407",
+  "files": {
+    "patch_chat_snapshot.py": "5dc44a7c976f06da0d33995421f711e1a16aa78870e57038b1b5279e75e9e480",
+    "radiance_fair_scheduler.py": "857487270e3b9245834ed2de9d86dbe29bde64a0cdc90805a609454c4dcc303e",
+    "radiance_cache_telemetry.py": "3582b85d50f3b9a7cb5b7df127794c5a47084288d23cb18a6a285bdb3d895537"
+  }
+}

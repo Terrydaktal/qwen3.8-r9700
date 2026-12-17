@@ -1,0 +1,320 @@
+{
+  "date": "2026-12-03",
+  "status": "experimental",
+  "production_tool_format": "xml",
+  "hardware": "R9700",
+  "model": "qwen3.8-27b-uncensored-mxfp4",
+  "compact_parser_sha256": "0bef93fc0228c52c17abd4a86d2e3fb8cfd08e2a81cc54a29b209c8468f16da6",
+  "method": {
+    "reasoning_effort": "xhigh",
+    "temperature": 0,
+    "seed": 42,
+    "synthetic_tools": true,
+    "executed_generated_tools": false,
+    "archive": "Six warm requests per format on the same completions endpoint, identical test instruction, format-specific prerendered prompts. Wall time includes prefill and reasoning. Correctness checks the tool name, order and arguments.",
+    "other_cases": "XML used completions and native extraction. Compact JSON used chat completions and the streaming tool parser. The three-call batch had a 1024-output-token limit. One fixed-seed batch does not measure a general failure rate."
+  },
+  "cases": {
+    "archive": {
+      "native_xml": {
+        "correct": 6,
+        "trials": 6,
+        "median_wall_ms": 858.0,
+        "wall_ms": [
+          856,
+          868,
+          857,
+          859,
+          857,
+          859
+        ],
+        "output_tokens": [
+          104
+        ],
+        "rounds": [
+          17
+        ],
+        "server_records": 5
+      },
+      "compact_json": {
+        "correct": 6,
+        "trials": 6,
+        "median_wall_ms": 1184.5,
+        "wall_ms": [
+          1181,
+          1191,
+          1182,
+          1201,
+          1184,
+          1185
+        ],
+        "output_tokens": [
+          76
+        ],
+        "rounds": [
+          17
+        ],
+        "server_records": 6
+      },
+      "compact_json_previous_grouped_rule": {
+        "correct": 6,
+        "trials": 6,
+        "median_wall_ms": 1213.5,
+        "wall_ms": [
+          1217,
+          1196,
+          1201,
+          1210,
+          1218,
+          1219
+        ],
+        "output_tokens": [
+          76
+        ],
+        "rounds": [
+          17
+        ],
+        "server_records": 6
+      }
+    },
+    "quoted_shell": {
+      "native_xml": {
+        "correct": 3,
+        "trials": 3,
+        "median_wall_ms": 929,
+        "wall_ms": [
+          927,
+          943,
+          929
+        ],
+        "output_tokens": [
+          107
+        ],
+        "rounds": [
+          19
+        ],
+        "server_records": 3
+      },
+      "compact_json": {
+        "correct": 3,
+        "trials": 3,
+        "median_wall_ms": 3443,
+        "wall_ms": [
+          3443,
+          3448,
+          3443
+        ],
+        "output_tokens": [
+          222
+        ],
+        "rounds": [
+          56
+        ],
+        "server_records": 3
+      },
+      "compact_json_previous_grouped_rule": {
+        "correct": 3,
+        "trials": 3,
+        "median_wall_ms": 3492,
+        "wall_ms": [
+          3487,
+          3500,
+          3492
+        ],
+        "output_tokens": [
+          222
+        ],
+        "rounds": [
+          56
+        ],
+        "server_records": 3
+      }
+    },
+    "shell": {
+      "native_xml": {
+        "correct": 1,
+        "trials": 1,
+        "median_wall_ms": 565,
+        "wall_ms": [
+          565
+        ],
+        "output_tokens": [
+          56
+        ],
+        "rounds": [
+          9
+        ],
+        "server_records": 1
+      },
+      "compact_json": {
+        "correct": 1,
+        "trials": 1,
+        "median_wall_ms": 973,
+        "wall_ms": [
+          973
+        ],
+        "output_tokens": [
+          48
+        ],
+        "rounds": [
+          13
+        ],
+        "server_records": 1
+      }
+    },
+    "parallel": {
+      "native_xml": {
+        "correct": 1,
+        "trials": 1,
+        "median_wall_ms": 1766,
+        "wall_ms": [
+          1766
+        ],
+        "output_tokens": [
+          241
+        ],
+        "rounds": [
+          42
+        ],
+        "server_records": 1
+      },
+      "compact_json": {
+        "correct": 0,
+        "trials": 1,
+        "median_wall_ms": 9189,
+        "wall_ms": [
+          9189
+        ],
+        "output_tokens": [
+          1024
+        ],
+        "rounds": [
+          155
+        ],
+        "server_records": 1
+      }
+    }
+  },
+  "grammar_replay": {
+    "median_mask_build_ms": {
+      "archive": {
+        "grouped": 48.513,
+        "final": 0.327
+      },
+      "escaped": {
+        "grouped": 90.71,
+        "final": 0.865
+      }
+    },
+    "cases": 25,
+    "encodings_per_case": 2,
+    "full_masks_compared": 2456,
+    "rollback_checks": 141,
+    "malformed_sequences_rejected": 20,
+    "vocab": 248320
+  },
+  "matched_control": {
+    "output_tokens": 104,
+    "rounds": 17,
+    "accepted_draft_tokens": 87,
+    "proposed_draft_tokens": 112,
+    "measured_requests_per_arm": 3,
+    "median_interior_full_width_round_ms": {
+      "native_xml": 36.217,
+      "full_head": 39.357,
+      "dormant_grammar": 57.591,
+      "full_head_and_dormant_grammar": 57.637
+    },
+    "paired_full_head_penalty_ms": 3.113,
+    "paired_structured_overhead_with_full_head_ms": 18.24
+  },
+  "gpu_traces": {
+    "window_ms": 600,
+    "conditions": [
+      "full_head_and_dormant_grammar",
+      "full_head"
+    ],
+    "complete_cycles": [
+      7,
+      12
+    ],
+    "identical_synthetic_output_tokens": 241,
+    "median_grammar_mask_kernel_ms": 0.014519,
+    "cycle_delta_ms": 19.342594,
+    "extra_target_graph_internal_gaps_ms": 12.297281,
+    "limitation": "The captures locate additional time between target kernels. They do not identify which individual stream dependency causes the gap."
+  },
+  "source_receipts": {
+    "compact-grammar-v2-G7QhyKki/bench_final.py": "38e44b45b8fc0daadc55eb26ee3b9a4a37d91ea03149f24be1c0b8f9d6d62cb4",
+    "compact-grammar-v2-G7QhyKki/final.jsonl": "1bef7532c190279454cf1a45f21fceec5c5d6ad622fce9ea4b4b332fd0bb255a",
+    "compact-grammar-v2-G7QhyKki/mask-timing.jsonl": "e11f0bc3d05e0419f13ec5ab0736df2dbdc4d0cb0b1b5b68bdece2ee88cbb605",
+    "compact-grammar-v2-G7QhyKki/distributed-final.json": "474eed4708b2964495598143dfe6dbe7ea8f056de9f984fe7cef897dc6cba05e",
+    "compact-round-cost-IkMXesZI/headcontrol.jsonl": "3314b693756b2a502eba6beceef961737a6589d813d6c753efdf2f87b259cd14",
+    "compact-round-cost-IkMXesZI/round-attribution.json": "0f5a1055976d22ca4b8593b0ffd2e86e298473e72319e17da8682bb6e5a8370d",
+    "compact-round-cost-IkMXesZI/capture.jsonl": "fb09d799381c774c2ec76cf0bd1c862e577e38a22560f4b32905d5870b197033",
+    "compact-round-cost-IkMXesZI/stage-attribution-final.json": "eb0dac114f87765157a73500b778be5c9fe72d3d2a9c79c90f414f24b357aea9",
+    "compact-round-cost-IkMXesZI/full-head-trace.json": "6de377d870a4e0de81df972af536e17a3135f90b6ccd766deae9df806dace789",
+    "compact-round-cost-IkMXesZI/full-head-dormant-trace.json": "96506a58f5791427edcee42d0ff86c726519af7def9d661f935cb264889edeb0",
+    "compact-xml-gpu-sq2cqhbz/report.md": "648c607216708fc32cd8ede6ae3ce001a65da081bbe8cb07b76018745095cd0c"
+  },
+  "native_xml_rollout": {
+    "native_tool_parser": "qwen3_xml",
+    "reasoning_parser": "qwen3",
+    "runtime_abi": "4daf9c5ebd4471c65e21ecf1ca5a0e08fd829833761995a006d07b39b1e67261",
+    "previous_runtime_abi": "88a3da7c0c52738d827a2b3a1af296f4b02fbeda78667ec617ab32ad4df5b182",
+    "same_snapshot_data_abi": "c950b8bd7955820b387d91f7d66d10749ce53dec3af78c5dc4c4b8fe751fda1d",
+    "wire_checks": [
+      {
+        "case": "new chat with Bash",
+        "wire_format": "xml",
+        "calls": 1,
+        "expected_arguments": true,
+        "finish_reason": "tool_calls",
+        "argument_fragments": [
+          2
+        ],
+        "tool_token_receipts": [
+          25
+        ]
+      },
+      {
+        "case": "resumed structured tool history",
+        "wire_format": "xml",
+        "calls": 1,
+        "expected_arguments": true,
+        "finish_reason": "tool_calls",
+        "argument_fragments": [
+          5
+        ],
+        "tool_token_receipts": [
+          49
+        ]
+      },
+      {
+        "case": "three calls in one turn",
+        "wire_format": "xml",
+        "calls": 3,
+        "expected_arguments": true,
+        "finish_reason": "tool_calls",
+        "argument_fragments": [
+          3,
+          3,
+          4
+        ],
+        "tool_token_receipts": [
+          38,
+          38,
+          38
+        ]
+      }
+    ],
+    "installed_pi_streaming_check": {
+      "stop": "toolUse",
+      "tool": "run_shell_command",
+      "arguments": {
+        "command": "date"
+      },
+      "toolcallDeltaEvents": 3
+    }
+  }
+}

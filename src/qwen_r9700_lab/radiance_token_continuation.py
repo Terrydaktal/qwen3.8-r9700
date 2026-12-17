@@ -252,6 +252,7 @@ class TokenContinuationLedger:
         self.max_chats, self.max_tokens = max_chats, max_tokens
         self.max_bytes, self.max_pending = max_bytes, max_pending
         self._records = OrderedDict()
+        self._preview_basis = {}
         self._active = {}
         self._lock = threading.RLock()
         self._health = {"read_errors": 0, "write_errors": 0, "rejections": 0}
@@ -336,7 +337,7 @@ class TokenContinuationLedger:
         finally:
             os.close(fd)
 
-    def _read(self, directory, key, *, allow_cached=False):
+    def _read(self, directory, key, *, cached=None):
         try:
             fd = os.open(
                 key + ".ctok",
@@ -354,7 +355,6 @@ class TokenContinuationLedger:
                 info.st_mtime_ns,
                 info.st_ctime_ns,
             )
-            cached = self._records.get(key) if allow_cached else None
             if cached is not None and cached.file_stamp == stamp:
                 return cached
             limit = min(self.max_tokens * 4, self.max_bytes) + MAX_HEADER + 44
@@ -492,7 +492,11 @@ class TokenContinuationLedger:
                 try:
                     with self._directory() as directory, self._disk_lock(directory):
                         record = self._read(
-                            directory, identity.key, allow_cached=not verify_disk
+                            directory,
+                            identity.key,
+                            cached=None
+                            if verify_disk
+                            else self._records.get(identity.key),
                         )
                 except (OSError, ValueError, TypeError):
                     self._health["read_errors"] += 1
@@ -574,29 +578,43 @@ class TokenContinuationLedger:
                 if not active.leases:
                     self._active.pop(lease.identity.key, None)
 
-    def _preview_record(self, identity):
+    def _preview_record(self, identity, *, verified=None):
         """Read the settled basis without changing MRU state or creating files."""
         with self._lock:
+            key = identity.key
             if (
-                identity.key in self._active
-                or sum(len(row.leases) for row in self._active.values()) >= self.max_pending
+                key in self._active
+                or sum(len(row.leases) for row in self._active.values())
+                >= self.max_pending
             ):
                 raise ValueError("continuation journal has an active turn")
             if self.root is None:
-                record = self._records.get(identity.key)
+                record = self._records.get(key)
             else:
+                # Keep one independently authenticated preview basis. Reopening
+                # a chat does not change the real request ledger's eviction order.
+                cached = (
+                    verified or self._preview_basis.get(key) or self._records.get(key)
+                )
                 try:
                     with self._directory(create=False) as directory:
                         try:
                             with self._disk_lock(directory, preview=True):
-                                record = self._read(directory, identity.key)
+                                record = self._read(directory, key, cached=cached)
                         except FileNotFoundError:
-                            if self._read(directory, identity.key) is not None:
-                                raise ValueError("continuation journal lock is missing") from None
+                            if self._read(directory, key) is not None:
+                                raise ValueError(
+                                    "continuation journal lock is missing"
+                                ) from None
                             record = None
                 except FileNotFoundError:
-                    return None
-            return record if record and record.identity_digest == identity.digest else None
+                    record = None
+            if record is None or record.identity_digest != identity.digest:
+                self._preview_basis.pop(key, None)
+                return None
+            if self.root is not None and self._preview_basis.get(key) is not record:
+                self._preview_basis = {key: record}
+            return record
 
     def fork_preview(self, identity):
         """Give the real renderer an isolated, in-memory view of the same journal."""
@@ -610,14 +628,13 @@ class TokenContinuationLedger:
         )
         if record is not None:
             snapshot._records[identity.key] = record
-        version = record.version if record is not None else None
 
         def current():
             try:
-                observed = self._preview_record(identity)
+                observed = self._preview_record(identity, verified=record)
             except (OSError, ValueError):
                 return False
-            return (observed.version if observed is not None else None) == version
+            return observed is record or observed == record
 
         return snapshot, current
 

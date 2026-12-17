@@ -32,6 +32,61 @@ def source():
     ).decode()
 
 
+def test_cold_query_hook_retains_stock_encoding_and_is_idempotent(patcher):
+    source = gzip.decompress(
+        (ROOT / "tests/fixtures/vllm_028_query_attribution_base.py.gz").read_bytes()
+    ).decode()
+    patched = patcher.base_query_attribution(source)
+    assert patcher.base_query_attribution(patched) == patched
+    with pytest.raises(ValueError, match="differs from the pinned runtime"):
+        patcher.base_query_attribution(source + "\n# unknown renderer change\n")
+
+    stock_class = next(
+        node for node in ast.parse(source).body if isinstance(node, ast.ClassDef)
+    )
+    patched_class = next(
+        node for node in ast.parse(patched).body if isinstance(node, ast.ClassDef)
+    )
+    functions = []
+    for body in (stock_class, patched_class):
+        call = next(
+            node
+            for node in body.body
+            if getattr(node, "name", None) == "_tokenize_prompt"
+        )
+        environment = {
+            "TextPrompt": dict,
+            "TokensPrompt": dict,
+            "TokenizeParams": object,
+        }
+        exec(
+            compile(ast.Module(body=[call], type_ignores=[]), "base.py", "exec"),
+            environment,
+        )
+        functions.append(environment["_tokenize_prompt"])
+
+    calls = []
+
+    def tokenizer(text, **kwargs):
+        calls.append((text, kwargs))
+        return {"input_ids": [3, 9, 7]}
+
+    base = SimpleNamespace(
+        get_tokenizer=lambda: tokenizer,
+        _wants_offsets=lambda *_: False,
+        _build_tokens_prompt=lambda ids, prompt, **kw: (ids, prompt, kw),
+    )
+    prompt = {"prompt": "sample"}
+    options = {"add_special_tokens": False, "max_length": 32, "truncation": True}
+    params = SimpleNamespace(get_encode_kwargs=lambda: options)
+    observations = []
+    assert functions[1](
+        base, prompt, params, lambda *args: observations.append(args)
+    ) == functions[0](base, prompt, params)
+    assert calls == [("sample", options), ("sample", options)]
+    assert observations == [(tokenizer, {"input_ids": [3, 9, 7]})]
+
+
 def renderer(source, timeline):
     candidates = [
         node

@@ -95,6 +95,90 @@ def test_canonical_render_witness_is_bound_to_durable_journal_metadata(tmp_path)
     assert after.output_identity_format == "json_semantics_v1"
 
 
+def test_preview_reuses_a_verified_journal_without_touching_the_request_ledger(
+    tmp_path, monkeypatch
+):
+    root = tmp_path / "private"
+    writer = continuation.TokenContinuationLedger(root)
+    assert record(writer)
+    other = identity(cache_salt="synthetic:other:generation")
+    assert record(writer, who=other)
+    ledger = continuation.TokenContinuationLedger(root)
+    before = ledger.health
+    read = os.read
+    reads = []
+
+    def observe(fd, length):
+        reads.append(length)
+        return read(fd, length)
+
+    monkeypatch.setattr(continuation.os, "read", observe)
+    snapshot, still_current = ledger.fork_preview(identity())
+    basis = snapshot.get_record(identity())
+    assert list(basis.tokens) == RAW_PREFIX + OUTPUT_IDS
+    assert reads
+    reads.clear()
+    assert still_current()
+    assert still_current()
+    another_snapshot, another_current = ledger.fork_preview(identity())
+    assert another_snapshot.get_record(identity()) is basis
+    assert another_current()
+    assert not reads
+    ledger.fork_preview(other)
+    assert reads
+    assert list(ledger._preview_basis) == [other.key]
+    reads.clear()
+    assert still_current()  # The original guard can still use its verified basis.
+    assert not reads
+    assert ledger.health == before
+
+
+@pytest.mark.parametrize("replace_file", [False, True])
+def test_preview_rejects_same_version_with_changed_tokens(tmp_path, replace_file):
+    root = tmp_path / "private"
+    ledger = continuation.TokenContinuationLedger(root)
+    assert record(ledger)
+    snapshot, still_current = ledger.fork_preview(identity())
+    path = root / (identity().key + ".ctok")
+    original = path.stat()
+    changed = bytearray(path.read_bytes()[:-32])
+    changed[-4] = 51
+    changed += hashlib.sha256(changed).digest()
+    if replace_file:
+        replacement = path.with_suffix(".tmp")
+        replacement.write_bytes(changed)
+        replacement.chmod(0o600)
+        replacement.replace(path)
+    else:
+        path.write_bytes(changed)
+    os.utime(path, ns=(original.st_atime_ns, original.st_mtime_ns))
+    assert not still_current()
+    current, guard = ledger.fork_preview(identity())
+    assert (
+        current.get_record(identity()).version
+        == snapshot.get_record(identity()).version
+    )
+    assert current.get_record(identity()).tokens[-1] == 51
+    assert guard()
+
+
+def test_preview_cached_basis_still_checks_lock_and_file_permissions(tmp_path):
+    root = tmp_path / "private"
+    ledger = continuation.TokenContinuationLedger(root)
+    assert record(ledger)
+    _, still_current = ledger.fork_preview(identity())
+    assert still_current()
+    path = root / (identity().key + ".ctok")
+    with (root / ".lock").open("rb") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        assert not still_current()
+    path.chmod(0o644)
+    assert not still_current()
+    (root / ".lock").unlink()
+    path.chmod(0o600)
+    assert not still_current()
+
+
 @pytest.mark.parametrize(
     "changes",
     [

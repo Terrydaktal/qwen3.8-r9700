@@ -42,6 +42,128 @@ def scope(path="/v1/chat/completions"):
     return {"type": "http", "method": "POST", "path": path}
 
 
+@pytest.fixture
+def prefill_phase_status(observer, tmp_path, monkeypatch):
+    module, *_ = observer
+    base = tmp_path / "scheduler"
+    monkeypatch.setenv("QWEN_ROUND_EVENT_STATUS_PATH", str(base))
+    row = {
+        "request_id": module._hash("engine-request-id"),
+        "input_tokens": 20,
+        "phase": "generate",
+        "first_token_ms": 458.9,
+        "timings_ms": {"gpu_queue": 333.3, "prefill": 125.6},
+    }
+    status = {
+        "schema": "urn:qwen-r9700:request-phases:v2",
+        "updated_at": module.time.time(),
+        "requests": [row],
+        "recent": [],
+    }
+    return module, tmp_path / "scheduler-phases.json", status, row
+
+
+@pytest.mark.parametrize("completed", [False, True])
+def test_exact_prefill_receipts_share_one_completed_phase_read(
+    prefill_phase_status, monkeypatch, completed
+):
+    module, path, status, row = prefill_phase_status
+    row["prefill_started_ms"] = module.time.monotonic() * 1000 - 150
+    if completed:
+        row["phase"] = "complete"
+        status["recent"] = status.pop("requests")
+    path.write_text(json.dumps(status))
+    state = {
+        "identities": {},
+        "token_continuation": {
+            "admitted": True,
+            "prompt": [0] * 20,
+            "tool_prefill_ranges": [("call_1", 14, 17)],
+            "query_prefill_ranges": [(3, 17, 19)],
+        },
+    }
+    read_prefill = module._read_completed_prefill
+    reads = []
+
+    def record_read(request_id, prompt_tokens):
+        reads.append((request_id, prompt_tokens))
+        return read_prefill(request_id, prompt_tokens)
+
+    monkeypatch.setattr(module, "_read_completed_prefill", record_read)
+    context = module._request.set(state)
+    try:
+        # A count can be verified even when there is no engine-side identity yet.
+        assert "prefill_ms" not in module.query_prefill_breakdown(20, 13)
+        state["identities"]["request_id"] = row["request_id"]
+        assert "prefill_ms" not in module.query_prefill_breakdown(20, 20)
+        tool = module.tool_prefill_breakdown(20, 13)
+        assert tool == {
+            "total_tokens": 7,
+            "shared_tokens": 4,
+            "tools": [{"tool_call_id": "call_1", "tokens": 3}],
+            "prefill_ms": 125.6,
+            "prefill_started_ms": row["prefill_started_ms"],
+            "clock_id": module._clock_id(),
+        }
+        path.unlink()  # The original phase can retire before final usage.
+        assert module.query_prefill_breakdown(20, 13) == {
+            "messages": [{"message_index": 3, "tokens": 2}],
+            "prefill_ms": 125.6,
+        }
+        usage = SimpleNamespace(prompt_tokens=20)
+        module.tool_prefill_usage(usage, 13)
+        assert usage.qwen_tool_prefill == tool
+        assert reads == [(row["request_id"], 20)]
+    finally:
+        module._request.reset(context)
+
+
+@pytest.mark.parametrize(
+    "change_status, change_row",
+    [
+        ({"schema": "unknown"}, {}),
+        ({"updated_at": 0}, {}),
+        ({"updated_at": float("inf")}, {}),
+        ({}, {"request_id": "another request"}),
+        ({}, {"input_tokens": 21}),
+        ({}, {"phase": "prefill"}),
+        ({}, {"first_token_ms": None}),
+        ({}, {"first_token_ms": float("inf")}),
+        ({}, {"timings_ms": {"prefill": 1_000}}),
+        ({}, {"timings_ms": {"prefill": float("nan")}}),
+        ({}, {"timings_ms": {"gpu_queue": 125.6}}),
+    ],
+)
+def test_prefill_duration_requires_matching_completed_scheduler_phase(
+    prefill_phase_status, change_status, change_row
+):
+    module, path, status, row = prefill_phase_status
+    request_id = row["request_id"]
+    status.update(change_status)
+    row.update(change_row)
+    path.write_text(json.dumps(status))
+    assert module._read_completed_prefill(request_id, 20) is None
+
+
+@pytest.mark.parametrize("started", [None, True, -1, float("nan"), float("inf")])
+def test_missing_or_invalid_prefill_start_preserves_duration(prefill_phase_status, started):
+    module, path, status, row = prefill_phase_status
+    if started is not None:
+        row["prefill_started_ms"] = started
+    path.write_text(json.dumps(status))
+    assert module._read_completed_prefill(row["request_id"], 20) == (125.6, None)
+
+
+def test_missing_or_invalid_phase_file_omits_optional_duration(prefill_phase_status):
+    module, path, _status, row = prefill_phase_status
+    request_id = row["request_id"]
+    assert module._read_completed_prefill(request_id, 20) is None
+    path.write_bytes(b"[" * (module._REQUEST_PHASE_LIMIT + 1))
+    assert module._read_completed_prefill(request_id, 20) is None
+    path.write_bytes(b"[" * 10_000)
+    assert module._read_completed_prefill(request_id, 20) is None
+
+
 @pytest.mark.parametrize(
     "requested, models_status, health_status, expected_status, verified",
     [

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import atexit
 import contextlib
+import fcntl
 import functools
 import gc
 import hashlib
@@ -21,11 +22,13 @@ import json
 import math
 import os
 import resource
+import stat
 import sys
 import threading
 import time
 import uuid
 from collections import deque
+from itertools import pairwise
 from pathlib import Path
 
 SCHEMA = "urn:coherence:cache-job-timings:v1"
@@ -56,8 +59,10 @@ _IDENTITIES = {
     "request_id",
     "external_request_id",
     "http_request_id",
+    "graph_id",
 }
 _COUNTS = {
+    "scheduler_mamba_column",
     "round",
     "computed_tokens",
     "input_tokens",
@@ -131,8 +136,15 @@ _LABELS = {
     "operation",
     "unit",
     "scope",
+    "graph_mode",
+    "scheduler_mamba_status",
+    "worker_mamba_status",
 }
 _LABEL_VALUES = {
+    "eager",
+    "piecewise",
+    "full",
+    "device_only",
     "gpu",
     "filesystem",
     "store",
@@ -261,6 +273,7 @@ _LABEL_VALUES = {
     "unsupported_tokens",
 }
 _METRICS = {
+    "cache_preview_ms",
     "gpu_elapsed_ms",
     "queue_ms",
     "lifetime_ms",
@@ -311,6 +324,13 @@ def fields(values):
             and type(value) is bool
         ):
             result[name] = value
+        elif name == "scheduler_mamba_blocks" and isinstance(value, (tuple, list)):
+            if len(value) <= 16 and all(
+                isinstance(row, (tuple, list)) and len(row) == 2
+                and all(type(v) is int and v >= 0 for v in row) for row in value
+            ):
+                # Allocation indices are process-local integers, never device pointers.
+                result[name] = [list(row) for row in value]
         elif name in {"logical_ranges", "job_ids"} and isinstance(value, (tuple, list)):
             # Logical indices only, never physical addresses or cache-key bytes.
             if name == "job_ids":
@@ -541,6 +561,628 @@ class MemoryPressureSamples:
         }
 
 
+def _valid_capture_digest(value):
+    return (
+        isinstance(value, str)
+        and len(value) == 64
+        and all(c in "0123456789abcdef" for c in value)
+    )
+
+
+class NativeRoundCapture:
+    """A bounded operator arm polled by the telemetry writer."""
+
+    window_s = 0.6
+    round_history_ns = 2_000_000_000
+    max_arm_seconds = 3600
+
+    def __init__(self, status_path, trace_id, clock_id=None):
+        self.directory = Path(str(status_path) + "-native-capture")
+        self.trace_id = trace_id
+        self.clock_id = clock_id
+        self.checked_at = 0.0
+        self.arm = None
+        self.previous = None
+        self.consecutive = 0
+        self.active = False
+        self.phase = "slow"
+        self.slow = None
+        self.history = deque(maxlen=256)
+        self.replays = deque(maxlen=256)
+        self.gpu_times = deque(maxlen=256)
+        self.finished = deque(maxlen=1)
+        self.last_result = None
+
+    def _directory_fd(self):
+        fd = os.open(self.directory, os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY)
+        info = os.fstat(fd)
+        if info.st_uid == os.geteuid() and not info.st_mode & 0o077:
+            return fd
+        os.close(fd)
+        raise ValueError("capture directory must be owner-private")
+
+    def read_arm(self, directory_fd):
+        fd = os.open(
+            "arm.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory_fd
+        )
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(fd)
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or info.st_uid != os.geteuid()
+                or info.st_mode & 0o077
+                or info.st_size > 1024
+            ):
+                return None
+            arm = json.loads(stream.read(1025))
+        if (
+            not isinstance(arm, dict)
+            or arm.get("worker_trace_id") != self.trace_id
+            or arm.get("action") != "capture_native_gpu_once"
+        ):
+            return None
+        expires = arm.get("expires_at")
+        if (
+            type(expires) not in (float, int)
+            or not 0 < expires <= time.time() + self.max_arm_seconds
+        ):
+            return None
+        low = arm.get("min_context", 35_000)
+        high = arm.get("max_context", 65_000)
+        slow_ms = arm.get("min_round_ms", 52)
+        recovery_ms = arm.get("recovery_round_ms", 46)
+        paired = arm.get("paired", False)
+        chat = arm.get("chat_id")
+        if (
+            type(low) is not int
+            or type(high) is not int
+            or not 0 <= low <= high <= 2_000_000
+            or type(slow_ms) not in (int, float)
+            or not 1 <= slow_ms <= 500
+            or type(paired) is not bool
+            or (
+                paired
+                and (
+                    type(recovery_ms) not in (int, float)
+                    or not 1 <= recovery_ms < slow_ms
+                )
+            )
+            or (chat is not None and not _valid_capture_digest(chat))
+        ):
+            return None
+        return {
+            "file": (info.st_dev, info.st_ino),
+            "expires_at": expires,
+            "min_context": low,
+            "max_context": high,
+            "min_round_ms": slow_ms,
+            "recovery_round_ms": recovery_ms,
+            "paired": paired,
+            "chat_id": chat,
+            "pair_id": hashlib.sha256(
+                f"{self.trace_id}:{info.st_dev}:{info.st_ino}:{expires}".encode()
+            ).hexdigest()[:32],
+        }
+
+    def poll(self):
+        now = time.monotonic()
+        if self.finished:
+            report, fd, arm, trigger, ready_ns = self.finished[0]
+            if time.monotonic_ns() >= ready_ns:
+                self.finished.popleft()
+                self.finish(report, fd, arm, trigger)
+        if self.active or now < self.checked_at:
+            return
+        self.checked_at = now + 1
+        latest = None
+        try:
+            fd = self._directory_fd()
+            try:
+                latest = self.read_arm(fd)
+            finally:
+                os.close(fd)
+        except (OSError, ValueError, UnicodeError):
+            pass
+        if latest and latest["expires_at"] <= time.time():
+            if self.arm:
+                self.last_result = "expired_waiting_for_" + self.phase
+            latest = None
+        if latest != self.arm:
+            self.previous, self.consecutive = None, 0
+            self.phase, self.slow = "slow", None
+        self.arm = latest
+
+    def observe(self, values, start_ns=None, end_ns=None):
+        if not self.arm and not self.active:
+            self.poll()
+        if not self.arm and not self.active:
+            return
+        if type(start_ns) is int and type(end_ns) is int:
+            self.gpu_times.append(
+                {
+                    **fields(values),
+                    "submit_start_ns": start_ns,
+                    "submit_end_ns": end_ns,
+                    "observed_complete_ns": time.monotonic_ns(),
+                }
+            )
+        if self.active or not self.arm:
+            return
+        arm = self.arm
+        ctx, ms = values.get("computed_tokens"), values.get("gpu_elapsed_ms")
+        request, number, chat = (
+            values.get(key) for key in ("request_id", "round", "chat_id")
+        )
+        now = time.time()
+        eligible = (
+            values.get("success")
+            and values.get("stream_match")
+            and values.get("job_kind") != "prefill"
+            and values.get("scheduled_tokens") == 8
+            and type(ctx) is int
+            and arm["min_context"] <= ctx <= arm["max_context"]
+            and type(ms) in (int, float)
+            and math.isfinite(ms)
+            and isinstance(request, str)
+            and type(number) is int
+            and now < arm["expires_at"]
+            and (arm["chat_id"] is None or chat == arm["chat_id"])
+        )
+        if self.phase == "slow":
+            eligible = eligible and arm["min_round_ms"] <= ms <= 500
+        else:
+            same_owner = (
+                chat == self.slow["chat_id"]
+                if _valid_capture_digest(self.slow.get("chat_id"))
+                else request == self.slow.get("request_id")
+            )
+            eligible = eligible and 0 < ms <= arm["recovery_round_ms"] and same_owner
+        if not eligible:
+            self.previous, self.consecutive = None, 0
+            return
+        self.consecutive = (
+            self.consecutive + 1 if self.previous == (request, number - 1) else 1
+        )
+        self.previous = (request, number)
+        if self.consecutive < 12:
+            return
+
+        fd = self._directory_fd()
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return
+            if self.read_arm(fd) != arm:
+                return
+            if self.phase == "recovery" or not arm["paired"]:
+                # Claim and verify the inode before consuming this arm.
+                dev, inode = arm["file"]
+                claim = f".claimed-{dev}-{inode}"
+                os.link(
+                    "arm.json",
+                    claim,
+                    src_dir_fd=fd,
+                    dst_dir_fd=fd,
+                    follow_symlinks=False,
+                )
+                try:
+                    owned = os.stat(claim, dir_fd=fd, follow_symlinks=False)
+                    if (owned.st_dev, owned.st_ino) != (dev, inode):
+                        return
+                    os.unlink("arm.json", dir_fd=fd)
+                finally:
+                    os.unlink(claim, dir_fd=fd)
+                self.arm = None
+            self.active = True
+            target_fd = os.dup(fd)
+            try:
+                threading.Thread(
+                    target=self._capture,
+                    args=(target_fd, fields(values), self.phase, arm),
+                    name="one-shot-native-gpu",
+                    daemon=True,
+                ).start()
+            except BaseException:
+                os.close(target_fd)
+                self.active = False
+                raise
+        finally:
+            os.close(fd)
+
+    @staticmethod
+    def _clock_anchor():
+        before = time.monotonic_ns()
+        realtime = time.time_ns()
+        after = time.monotonic_ns()
+        return {
+            "monotonic_ns": (before + after) // 2,
+            "realtime_ns": realtime,
+            "uncertainty_ns": (after - before + 1) // 2,
+        }
+
+    @staticmethod
+    def trace_clock(origin, launch_begin, started, stopped):
+        offset = started["realtime_ns"] - started["monotonic_ns"]
+        drift = abs(stopped["realtime_ns"] - stopped["monotonic_ns"] - offset)
+        origin_in_start = (
+            launch_begin["realtime_ns"] - 1_000_000
+            <= origin
+            <= started["realtime_ns"] + 1_000_000
+        )
+        if origin_in_start and drift <= 1_000_000:
+            return {
+                "status": "realtime_aligned",
+                "origin_monotonic_ns": origin - offset,
+                "uncertainty_ns": max(
+                    started["uncertainty_ns"], stopped["uncertainty_ns"]
+                )
+                + drift,
+            }
+        return {"status": "unverified"}
+
+    def _capture(self, directory_fd, trigger, phase, arm):
+        report = {
+            "schema": "urn:coherence:native-gpu-round-capture:v2",
+            "worker_trace_id": self.trace_id,
+            "clock_id": self.clock_id,
+            "pair_id": arm["pair_id"],
+            "capture_phase": phase,
+            "paired": arm["paired"],
+            "trigger": trigger,
+            "trigger_context": trigger["computed_tokens"],
+            "trigger_round_ms": trigger["gpu_elapsed_ms"],
+            "window_ms": round(self.window_s * 1000),
+        }
+        try:
+            import torch
+
+            launch_begin = self._clock_anchor()
+            profiler = torch.profiler.profile(
+                activities=[torch.profiler.ProfilerActivity.CUDA],
+                record_shapes=False,
+                profile_memory=False,
+                with_stack=False,
+                with_flops=False,
+                with_modules=False,
+            )
+            profiler.start()
+            started = self._clock_anchor()
+            try:
+                time.sleep(self.window_s)
+            finally:
+                stopped = self._clock_anchor()
+                profiler.stop()
+            drained = self._clock_anchor()
+            results = profiler.profiler.kineto_results
+            origin = results.trace_start_ns()
+            report["profile_window"] = {
+                "start_monotonic_ns": started["monotonic_ns"],
+                "stop_monotonic_ns": stopped["monotonic_ns"],
+                "start_call": launch_begin,
+                "end_call": drained,
+                "start_anchor": started,
+                "stop_anchor": stopped,
+                "trace_origin_ns": origin,
+                "trace_clock": self.trace_clock(origin, launch_begin, started, stopped),
+            }
+            report.update(self.kernel_times(results))
+        except Exception:
+            report["status"] = "capture_failed"
+        # The writer joins late marker results and retains a short post-capture control.
+        self.finished.append(
+            (report, directory_fd, arm, trigger, time.monotonic_ns() + 700_000_000)
+        )
+
+    def record_completed_rounds(self, batch):
+        if self.arm or self.active:
+            for row in batch:
+                if row["stage"] == "main_thread_round":
+                    self.history.append(
+                        {
+                            k: row[k]
+                            for k in (
+                                "request_id",
+                                "round",
+                                "start_ns",
+                                "end_ns",
+                                "duration_ms",
+                            )
+                            if k in row
+                        }
+                    )
+                elif row["stage"] == "full_graph_replay":
+                    self.replays.append(
+                        {
+                            k: row[k]
+                            for k in (
+                                "request_id",
+                                "round",
+                                "start_ns",
+                                "end_ns",
+                                "graph_id",
+                            )
+                            if k in row
+                        }
+                    )
+
+    def validate_rounds(self, report, arm, trigger):
+        window = report.get("profile_window")
+        if not window:
+            return {"status": "insufficient", "matched_rounds": []}
+        start, stop = window["start_monotonic_ns"], window["stop_monotonic_ns"]
+        gpu = {(row.get("request_id"), row.get("round")): row for row in self.gpu_times}
+        expected = trigger.get("request_id")
+        rows = []
+        for row in self.history:
+            if (
+                row["end_ns"] < start - self.round_history_ns
+                or row["start_ns"] > stop + self.round_history_ns
+            ):
+                continue
+            timing = gpu.get((row.get("request_id"), row.get("round")), {})
+            rows.append(
+                {
+                    **row,
+                    **{
+                        key: timing[key]
+                        for key in (
+                            "gpu_elapsed_ms",
+                            "scheduled_tokens",
+                            "computed_tokens",
+                            "submit_start_ns",
+                            "submit_end_ns",
+                            "observed_complete_ns",
+                        )
+                        if key in timing
+                    },
+                    "inside_profile": start <= row["start_ns"] <= row["end_ns"] <= stop,
+                    "verified_gpu_timing": timing.get("success") is True
+                    and timing.get("stream_match") is True,
+                }
+            )
+        mixed = any(
+            row.get("request_id") != expected
+            and row["start_ns"] < stop
+            and row["end_ns"] > start
+            for row in rows
+        )
+        inner = [
+            row
+            for row in rows
+            if row["inside_profile"] and row.get("request_id") == expected
+        ]
+        measured = [
+            row
+            for row in inner
+            if row.get("scheduled_tokens") == 8
+            and row["verified_gpu_timing"]
+            and "gpu_elapsed_ms" in row
+            and arm["min_context"]
+            <= row.get("computed_tokens", -1)
+            <= arm["max_context"]
+        ]
+        slow = report["capture_phase"] == "slow"
+        state = all(
+            arm["min_round_ms"] <= row["gpu_elapsed_ms"] <= 500
+            if slow
+            else 0 < row["gpu_elapsed_ms"] <= arm["recovery_round_ms"]
+            for row in measured
+        )
+        contiguous = all(b["round"] == a["round"] + 1 for a, b in pairwise(measured))
+        if mixed:
+            status = "mixed_requests"
+        elif len(measured) < 3 or len(measured) != len(inner) or not contiguous:
+            status = "insufficient"
+        else:
+            status = "matched" if state else "state_changed"
+        replays = [
+            row
+            for row in self.replays
+            if row["end_ns"] >= start - self.round_history_ns
+            and row["start_ns"] <= stop + self.round_history_ns
+        ]
+        return {
+            "status": status,
+            "matched_rounds": [row["round"] for row in measured],
+            "rounds": rows,
+            "full_graph_replays": replays,
+        }
+
+    def finish(self, report, fd, arm, trigger):
+        try:
+            report["round_validation"] = self.validate_rounds(report, arm, trigger)
+            name = f"capture-{time.time_ns()}-{self.trace_id}.json"
+            temporary = "." + name
+            output = os.open(
+                temporary,
+                os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW,
+                0o600,
+                dir_fd=fd,
+            )
+            try:
+                with os.fdopen(output, "w") as stream:
+                    json.dump(report, stream, separators=(",", ":"))
+                os.rename(temporary, name, src_dir_fd=fd, dst_dir_fd=fd)
+            finally:
+                try:
+                    os.unlink(temporary, dir_fd=fd)
+                except FileNotFoundError:
+                    pass
+            self.last_result = report["status"]
+            if arm["paired"] and self.phase == "slow":
+                self.slow = trigger
+                self.phase = "recovery"
+        except OSError:
+            self.last_result = "write_failed"
+        finally:
+            os.close(fd)
+            self.active = False
+            self.previous, self.consecutive = None, 0
+
+    def health(self):
+        return {
+            "supported": True,
+            "paired_supported": True,
+            "armed": self.arm is not None,
+            "active": self.active,
+            "next_phase": self.phase,
+            "last_result": self.last_result,
+        }
+
+    @staticmethod
+    def kernel_times(result):
+        # Keep numeric GPU intervals and digest symbols only. Never export a raw
+        # Kineto trace or request any CPU annotations, arguments, tensors or stacks.
+        symbols, groups, gpu_lanes, host_lanes, rows, activities = (
+            {},
+            {},
+            {},
+            {},
+            [],
+            [],
+        )
+        begin = result.trace_start_ns()
+        for event in result.events():
+            device = str(event.device_type()).rsplit(".", 1)[-1]
+            kind = str(event.activity_type()).upper().replace(" ", "_")
+            kernel = device == "CUDA" and kind in ("KERNEL", "CONCURRENT_KERNEL")
+            activity = None
+            if device == "CUDA" and kind in (
+                "GPU_MEMCPY",
+                "MEMCPY",
+                "GPU_MEMSET",
+                "MEMSET",
+            ):
+                activity = "copy" if "MEMCPY" in kind else "memset"
+            elif device == "CPU" and kind in (
+                "CUDA_RUNTIME",
+                "HIP_RUNTIME",
+                "CUDA_DRIVER",
+            ):
+                activity = _native_host_activity(event.name())
+            if not kernel and activity is None:
+                continue
+            if len(rows) + len(activities) >= 65_536:
+                return {"status": "event_limit_exceeded"}
+            group = event.linked_correlation_id() or event.correlation_id()
+            launch = groups.setdefault(group, len(groups)) if group else None
+            lane = event.device_resource_id()
+            lanes = gpu_lanes if device == "CUDA" else host_lanes
+            lane_index = lanes.setdefault(lane, len(lanes))
+            start = event.start_ns()
+            duration = event.end_ns() - start
+            if activity:
+                activities.append(
+                    [start - begin, duration, activity, lane_index, launch]
+                )
+                continue
+            symbol = event.name()
+            if symbol not in symbols:
+                if len(symbols) >= 512:
+                    return {"status": "symbol_limit_exceeded"}
+                symbols[symbol] = len(symbols)
+            rows.append([start - begin, duration, symbols[symbol], lane_index, launch])
+        families = (
+            "gemm",
+            "recurrent",
+            "gdn",
+            "conv",
+            "splitkv",
+            "attn",
+            "attention",
+            "rerank",
+            "topk",
+            "norm",
+            "quant",
+            "embed",
+            "sample",
+            "copy",
+        )
+        return {
+            "status": "complete" if rows else "no_native_kernels",
+            "symbol_family": [
+                next((kind for kind in families if kind in symbol.lower()), "other")
+                for symbol in symbols
+            ],
+            "symbol_sha256": [
+                hashlib.sha256(name.encode()).hexdigest() for name in symbols
+            ],
+            "interval_fields": [
+                "relative_start_ns",
+                "duration_ns",
+                "symbol",
+                "lane",
+                "launch",
+            ],
+            "intervals": rows,
+            "activity_fields": [
+                "relative_start_ns",
+                "duration_ns",
+                "kind",
+                "lane",
+                "launch",
+            ],
+            "activity_coverage": sorted({row[2] for row in activities}),
+            "activity_intervals": activities,
+        }
+
+
+def _native_host_activity(name):
+    allowed = {
+        "GraphLaunch": "host_graph_launch",
+        "LaunchKernel": "host_kernel_launch",
+        "ModuleLaunchKernel": "host_kernel_launch",
+        "ExtModuleLaunchKernel": "host_kernel_launch",
+        "StreamWaitEvent": "host_dependency",
+        "DeviceSynchronize": "host_wait",
+        "StreamSynchronize": "host_wait",
+        "EventSynchronize": "host_wait",
+    }
+    for prefix in ("hip", "cuda", "cu"):
+        if name.startswith(prefix):
+            return allowed.get(name[len(prefix) :].split("_", 1)[0])
+    return None
+
+
+def install_graph_capture_hook(manager):
+    if getattr(manager, "_qwen_native_graph_timing", False):
+        return
+    replay = manager.run_fullgraph
+
+    @functools.wraps(replay)
+    def run(self, desc):
+        recorder = _recorder
+        context = _round
+        if (
+            not recorder
+            or not (recorder.native_capture.arm or recorder.native_capture.active)
+            or not context.get("request_id")
+        ):
+            return replay(self, desc)
+        start = time.monotonic_ns()
+        try:
+            return replay(self, desc)
+        finally:
+            try:
+                graph = self.graphs.get(desc)
+                if graph is not None:
+                    identity = hashlib.sha256(
+                        f"{recorder.trace_id}:{id(graph)}".encode()
+                    ).hexdigest()
+                    recorder.emit(
+                        "full_graph_replay",
+                        start,
+                        time.monotonic_ns(),
+                        {**context, "graph_id": identity},
+                    )
+            except Exception:
+                recorder.round_sample_errors += 1
+
+    manager.run_fullgraph = run
+    manager._qwen_native_graph_timing = True
+
+
 class Recorder:
     def __init__(
         self,
@@ -563,6 +1205,12 @@ class Recorder:
             ).hexdigest()
         except OSError:
             self.clock_id = None
+        self.native_capture = NativeRoundCapture(status_path, self.trace_id, self.clock_id)
+        try:
+            from qwen_radiance_kfd_trace import RuntimeKfdCapture
+        except ImportError:
+            from qwen_r9700_lab.radiance_kfd_trace import RuntimeKfdCapture
+        self.runtime_kfd_capture = RuntimeKfdCapture(status_path, self.trace_id)
         self.epoch_offset_ns = time.time_ns() - time.monotonic_ns()
         self.pending = deque()
         self.lock = threading.Lock()
@@ -571,6 +1219,7 @@ class Recorder:
         self.context_drops = 0
         self.gpu_hooks = False
         self.worker_first_work_hooks = False
+        self.native_graph_hook = False
         self.round_hook_attempt_ns = None
         self.round_sampler = None
         self.kfd_capture = None
@@ -659,6 +1308,15 @@ class Recorder:
                 self.round_sample_errors += 1
         with self.lock:
             batch = [self.pending.popleft() for _ in range(min(128, len(self.pending)))]
+        self.native_capture.record_completed_rounds(batch)
+        try:
+            self.native_capture.poll()
+        except Exception:
+            self.round_sample_errors += 1
+        try:
+            self.runtime_kfd_capture.poll()
+        except Exception:
+            self.round_sample_errors += 1
         started = time.monotonic_ns()
         if batch:
             try:
@@ -726,6 +1384,9 @@ class Recorder:
             "gpu_rounds": self.round_sampler.health()
             if self.round_sampler is not None
             else None,
+            "native_gpu_capture": self.native_capture.health(),
+            "native_graph_hook": self.native_graph_hook,
+            "runtime_kfd_capture": self.runtime_kfd_capture.health(),
             "kfd_capture": self.kfd_capture.health()
             if self.kfd_capture is not None
             else None,
@@ -769,6 +1430,8 @@ class Recorder:
         self.stop.set()
         if self.thread is not None:
             self.thread.join(timeout=1)
+        if self.thread is None or not self.thread.is_alive():
+            self.runtime_kfd_capture.close()
 
 
 def configure(status_path=DEFAULT_STATUS):
@@ -796,6 +1459,39 @@ def generation_timings_enabled():
         _recorder is not None
         and os.environ.get("QWEN_GENERATION_ROUND_TELEMETRY", "1") != "0"
     )
+
+
+def record_execution_path(runner, output, graph_mode):
+    """Emit one worker-owned dispatch observation per change and every 128 rounds."""
+    if not generation_timings_enabled():
+        return
+    try:
+        metadata = output.qwen_fair
+        context = metadata.get("cache_timing_context") or {}
+        request = context.get("request_id")
+        number = context.get("round")
+        if not request or type(number) is not int or len(output.num_scheduled_tokens) != 1:
+            return
+        raw_mode = getattr(graph_mode, "name", None)
+        mode = {"FULL": "full", "PIECEWISE": "piecewise", "NONE": "eager"}.get(
+            raw_mode, "unavailable"
+        )
+        mapping = metadata.get("scheduler_mamba") or {"scheduler_mamba_status": "unavailable"}
+        align = getattr(getattr(runner, "model_state", None), "_align_mode", None)
+        worker_status = {True: "device_only", False: "not_applicable"}.get(align, "unavailable")
+        # Keep one observation per runner. A dropped transition can be recovered
+        # from the bounded periodic refresh even after file rotation.
+        key = (request, mode, mapping, worker_status)
+        if getattr(runner, "_qwen_last_execution_path", None) == key and number % 128:
+            return
+        runner._qwen_last_execution_path = key
+        emit(
+            "round_execution_path", **context,
+            scheduled_tokens=output.total_num_scheduled_tokens,
+            graph_mode=mode, worker_mamba_status=worker_status, **mapping,
+        )
+    except Exception:
+        _recorder.round_sample_errors += 1
 
 
 def _thread_snapshot():
@@ -1020,6 +1716,16 @@ class GpuRoundTimings:
                     cpu_ns=cpu_ns,
                     faults=faults,
                 )
+                if capture := getattr(self.recorder, "native_capture", None):
+                    try:
+                        capture.observe(values, item["start_ns"], item["end_ns"])
+                    except (OSError, ValueError, RuntimeError):
+                        self.recorder.round_sample_errors += 1
+                if capture := getattr(self.recorder, "runtime_kfd_capture", None):
+                    try:
+                        capture.observe(values, item["start_ns"], item["end_ns"])
+                    except (OSError, ValueError, RuntimeError):
+                        self.recorder.round_sample_errors += 1
                 self.completed += 1
             except Exception:
                 # Completion is uncertain: quarantine rather than reuse/wait.
@@ -1677,5 +2383,12 @@ def install_runtime_hooks():
             _recorder.source_hashes["round_runner"] = hashlib.sha256(
                 Path(sys.modules[GPUModelRunner.__module__].__file__).read_bytes()
             ).hexdigest()
+            try:
+                from vllm.v1.worker.gpu.cudagraph_utils import CudaGraphManager
+
+                install_graph_capture_hook(CudaGraphManager)
+                _recorder.native_graph_hook = True
+            except (ImportError, AttributeError):
+                _recorder.native_graph_hook = False
         except Exception:
             _recorder.round_sample_errors += 1

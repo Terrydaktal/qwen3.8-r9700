@@ -121,11 +121,13 @@ def _render_in_executor(
     kwargs.update(render_kwargs or {})
     conversation = messages if conversation is None else conversation
     encode_calls, tokenizing_calls = [], []
-    original_encode = tokenizer.encode
+    tokenizer_class = type(tokenizer)
+    original_encode = tokenizer_class.encode
+    original_call = tokenizer_class.__call__
     original_apply = tokenizer.apply_chat_template
     full_prompt_text = _decode(tokenizer, expected_ids)
 
-    def encode_spy(text, *args, **values):
+    def record_encode(text):
         if text == full_prompt_text:
             tokenizing_calls.append(True)
         encode_calls.append(
@@ -134,7 +136,18 @@ def _render_in_executor(
                 "exact_suffix": expected_suffix is not None and text == expected_suffix,
             }
         )
-        return original_encode(text, *args, **values)
+
+    @functools.wraps(original_encode)
+    def encode_spy(self, text, *args, **values):
+        if self is tokenizer:
+            record_encode(text)
+        return original_encode(self, text, *args, **values)
+
+    @functools.wraps(original_call)
+    def call_spy(self, text, *args, **values):
+        if self is tokenizer:
+            record_encode(text)
+        return original_call(self, text, *args, **values)
 
     @functools.wraps(original_apply)
     def apply_spy(*args, **values):
@@ -142,7 +155,8 @@ def _render_in_executor(
             tokenizing_calls.append(True)
         return original_apply(*args, **values)
 
-    tokenizer.encode = encode_spy
+    tokenizer_class.encode = encode_spy
+    tokenizer_class.__call__ = call_spy
     tokenizer.apply_chat_template = apply_spy
     token = timeline._request.set(state)
     try:
@@ -246,7 +260,8 @@ def _render_in_executor(
         }
     finally:
         timeline._request.reset(token)
-        tokenizer.encode = original_encode
+        tokenizer_class.encode = original_encode
+        tokenizer_class.__call__ = original_call
         tokenizer.apply_chat_template = original_apply
 
 
@@ -563,6 +578,60 @@ def qualify(
     }
 
 
+def _check_tool_prefill(timeline, state, tokenizer, checks, messages, suffix, retained, prompt):
+    from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionStreamResponse
+    from vllm.entrypoints.openai.engine.protocol import UsageInfo
+
+    # This independent check runs outside the measured serving path. Tokens that
+    # overlap template framing must be excluded even if they contain result text.
+    encoded = tokenizer(suffix, add_special_tokens=False, return_offsets_mapping=True)
+    owned = {}
+    for message in messages:
+        body = message["content"]
+        start = suffix.index(body)
+        end = start + len(body)
+        owned[message["tool_call_id"]] = [
+            retained + index
+            for index, (left, right) in enumerate(encoded["offset_mapping"])
+            if start <= left < right <= end
+        ]
+    checks["tool_prefill_offsets_describe_admitted_suffix"] = (
+        prompt[retained:] == encoded["input_ids"] and all(owned.values())
+    )
+    boundaries = {
+        "cold": 0,
+        "retained_prefix": retained,
+        "partial_tool": next(iter(owned.values()))[1],
+        "all_cached": len(prompt),
+    }
+    token = timeline._request.set(state)
+    try:
+        for label, cached in boundaries.items():
+            usage = UsageInfo(prompt_tokens=len(prompt))
+            timeline.tool_prefill_usage(usage, cached)
+            chunk = ChatCompletionStreamResponse(model="public-probe", choices=[], usage=usage)
+            detail = json.loads(chunk.model_dump_json(exclude_unset=True))["usage"].get(
+                "qwen_tool_prefill"
+            )
+            tools = [
+                {"tool_call_id": call_id, "tokens": sum(index >= cached for index in positions)}
+                for call_id, positions in owned.items()
+            ]
+            total = len(prompt) - cached
+            checks[f"tool_prefill_counts_{label}"] = detail == {
+                "total_tokens": total,
+                "shared_tokens": total - sum(row["tokens"] for row in tools),
+                "tools": tools,
+            }
+        usage = UsageInfo(prompt_tokens=len(prompt))
+        timeline.tool_prefill_usage(usage, None)
+        checks["tool_prefill_omits_unknown_engine_cache_count"] = (
+            "qwen_tool_prefill" not in usage.model_dump(exclude_unset=True)
+        )
+    finally:
+        timeline._request.reset(token)
+
+
 def qualify_tool_roundtrip(
     tokenizer,
     template,
@@ -693,8 +762,16 @@ def qualify_tool_roundtrip(
     first_history = [*messages, assistant]
     next_messages = [
         *first_history,
-        {"role": "tool", "tool_call_id": "public-call-0", "content": "Synthetic lookup completed."},
-        {"role": "tool", "tool_call_id": "public-call-1", "content": "Synthetic write completed."},
+        {
+            "role": "tool",
+            "tool_call_id": "public-call-0",
+            "content": "Synthetic lookup completed: café 😀.",
+        },
+        {
+            "role": "tool",
+            "tool_call_id": "public-call-1",
+            "content": "Synthetic write completed:\n日本語.",
+        },
     ]
     canonical_prefix = render_text(first_history, add_generation_prompt=False).removesuffix("\n")
     next_text = render_text(next_messages)
@@ -817,6 +894,11 @@ def qualify_tool_roundtrip(
                 tokenizer, second_ids[: len(raw_history)]
             ) == _decode(tokenizer, raw_history)
             timings["tool_roundtrip_admission_ms"] = (time.perf_counter() - tick) * 1000
+            if hasattr(timeline, "tool_prefill_usage"):
+                _check_tool_prefill(
+                    timeline, second, tokenizer, checks, next_messages[-2:], suffix,
+                    len(raw_history), second_ids,
+                )
             second_answer = "The public synthetic tools completed successfully."
             second_generated = generated_ids(second_answer)
             tick = time.perf_counter()

@@ -7,6 +7,7 @@ All work here uses existing CPU IDs; no GPU imports or synchronization occur.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import math
@@ -14,6 +15,7 @@ import os
 import re
 import time
 from array import array
+from bisect import bisect_left, bisect_right
 from collections import deque
 
 try:
@@ -36,6 +38,9 @@ _tokenizers = {}
 _UNSET = object()
 # At most eight process-local witnesses, containing only digests and lengths.
 _decoded_prefixes = deque(maxlen=8)
+_prepared_previews = {}
+_PREPARED_PREVIEW_LIMIT = 2
+_PREPARED_PREVIEW_SECONDS = 120
 
 
 def _get(value, name, default=None):
@@ -72,23 +77,30 @@ def _digest(value):
     return digest.hexdigest()
 
 
+def _unique_json_pairs(items):
+    result = {}
+    for key, value in items:
+        if key in result:
+            raise ValueError("duplicate tool argument key")
+        result[key] = value
+    return result
+
+
+def _invalid_json_constant(_value):
+    raise ValueError("nonfinite tool argument")
+
+
+_TOOL_JSON_DECODER = json.JSONDecoder(
+    object_pairs_hook=_unique_json_pairs, parse_constant=_invalid_json_constant
+)
+
+
 def _json_arguments(text):
     """Parse a complete argument object without losing ambiguous JSON data."""
 
-    def pairs(items):
-        result = {}
-        for key, value in items:
-            if key in result:
-                raise ValueError("duplicate tool argument key")
-            result[key] = value
-        return result
-
-    def invalid_constant(_value):
-        raise ValueError("nonfinite tool argument")
-
     if not isinstance(text, str) or len(text.encode()) > MAX_TEXT_BYTES:
         raise ValueError("unsupported tool argument representation")
-    value = json.loads(text, object_pairs_hook=pairs, parse_constant=invalid_constant)
+    value = _TOOL_JSON_DECODER.decode(text)
     if not isinstance(value, dict):
         raise TypeError("tool arguments must be an object")
     _json_identity(value)
@@ -193,7 +205,7 @@ def _canonical_prefix(tokenizer, conversation, tools, template_text, kwargs):
 
 
 def _raw_output_matches(turn, fields):
-    """Conservatively validate exact decoded fields and complete XML calls.
+    """Conservatively validate exact decoded fields and complete tool calls.
 
     This is not a replacement parser. Unsupported/ambiguous syntax disables
     normalization replay; ordinary canonical admission remains available.
@@ -235,14 +247,29 @@ def _raw_output_matches(turn, fields):
     body = body[first:]
     for call in calls:
         body = body.lstrip("\n")
-        match = re.match(r"<tool_call>\n<function=([A-Za-z_][A-Za-z0-9_.-]*)>\n", body)
-        if (
-            match is None
-            or call["type"] != "function"
-            or match[1] != call["function"]["name"]
-        ):
+        if call["type"] != "function" or not body.startswith("<tool_call>"):
             return False
         arguments = _json_arguments(call["function"]["arguments"])
+        payload = body[len("<tool_call>") :].lstrip(" \t\r\n")
+        if payload.startswith("{"):
+            try:
+                value, end = _TOOL_JSON_DECODER.raw_decode(payload)
+                if (
+                    set(value) != {"name", "arguments"}
+                    or value["name"] != call["function"]["name"]
+                    or _json_identity(value["arguments"]) != _json_identity(arguments)
+                ):
+                    return False
+            except (ValueError, RecursionError):
+                return False
+            rest = payload[end:].lstrip(" \t\r\n")
+            if not rest.startswith("</tool_call>"):
+                return False
+            body = rest[len("</tool_call>") :]
+            continue
+        match = re.match(r"<tool_call>\n<function=([A-Za-z_][A-Za-z0-9_.-]*)>\n", body)
+        if match is None or match[1] != call["function"]["name"]:
+            return False
         body = body[match.end() :]
         for key, expected in arguments.items():
             if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.-]*", key):
@@ -474,7 +501,11 @@ def begin(state, request, tokenizer, config):
                 return _report(state, "unsupported_messages")
         history = _digest(messages)
         if state.get("cache_reuse_preview"):
-            ledger, state["cache_preview_current"] = ledger.fork_preview(identity)
+            started = time.monotonic_ns()
+            try:
+                ledger, state["cache_preview_current"] = ledger.fork_preview(identity)
+            finally:
+                _preview_time(state.get("preview_timings"), "journal_open", started)
         lease = ledger.begin(identity)
         if lease is None:
             return _report(state, "overlapping_or_unavailable")
@@ -501,6 +532,11 @@ def begin(state, request, tokenizer, config):
         _report(state, "setup_unavailable")
 
 
+def _preview_time(timings, stage, started):
+    if timings is not None:
+        timings[stage] = round(timings.get(stage, 0) + (time.monotonic_ns() - started) / 1e6, 3)
+
+
 def template(state, text):
     turn = (state or {}).get("token_continuation")
     if turn is not None:
@@ -513,7 +549,12 @@ def template(state, text):
 
 
 def render_params(state, conversation, kwargs):
-    if (state or {}).get("token_continuation") is not None:
+    turn = (state or {}).get("token_continuation")
+    if turn is not None:
+        if not (state.get("cache_reuse_preview") or state.get("compaction_prepare")):
+            turn["query_messages"] = _query_messages(turn["messages"], conversation)
+            turn["tool_assistant_index"] = _trailing_tool_assistant(turn["messages"])
+
         # The pinned HF renderer uses run_in_executor without copying ContextVars.
         # Carry only this request's authentication callback across that boundary.
         # prefix_template removes it before resolving or executing Jinja kwargs.
@@ -677,10 +718,21 @@ def _authenticate_render_tokenizer(turn, backend):
     return True
 
 
-def _tool_content_spans(messages, conversation, assistant_index, suffix, kwargs):
-    """Verify the pinned template's trailing tool batch against the actual suffix."""
-    if len(messages) != len(conversation) or not suffix.startswith(
-        "\n<|im_start|>user"
+def _trailing_tool_assistant(messages):
+    index = len(messages) - 1
+    while index >= 0 and _get(messages[index], "role") == "tool":
+        index -= 1
+        if len(messages) - index > 65:
+            return None
+    if 0 <= index < len(messages) - 1 and _get(messages[index], "role") == "assistant":
+        return index
+    return None
+
+
+def _tool_payloads(messages, conversation, assistant_index, kwargs):
+    if (
+        len(messages) != len(conversation)
+        or _get(conversation[assistant_index], "role") != "assistant"
     ):
         return None
     calls = _get(messages[assistant_index], "tool_calls") or ()
@@ -693,10 +745,10 @@ def _tool_content_spans(messages, conversation, assistant_index, suffix, kwargs)
     pending = set(ids)
     if len(pending) != count:
         return None
-    cursor = len("\n<|im_start|>user")
-    opening = "\n<tool_response>\n"
-    closing = "\n</tool_response>"
-    ranges = []
+    limit = kwargs.get("max_tool_response_chars", 0)
+    if type(limit) is not int:
+        return None
+    payloads = []
     for index in range(assistant_index + 1, len(messages)):
         source, parsed = messages[index], conversation[index]
         call_id = _get(source, "tool_call_id")
@@ -706,7 +758,6 @@ def _tool_content_spans(messages, conversation, assistant_index, suffix, kwargs)
             or not isinstance(call_id, str)
             or call_id not in pending
             or _get(parsed, "tool_call_id") != call_id
-            or not suffix.startswith(opening, cursor)
         ):
             return None
         pending.remove(call_id)
@@ -722,34 +773,82 @@ def _tool_content_spans(messages, conversation, assistant_index, suffix, kwargs)
         if not isinstance(content, str) or _get(parsed, "content") != content:
             return None
         content = content.strip()
-        limit = kwargs.get("max_tool_response_chars", 0)
-        if type(limit) is not int:
-            return None
-        retained = len(content)
-        if kwargs.get("tool_call_format", "xml") != "json" and 0 < limit < retained:
-            retained = limit
-        start = cursor + len(opening)
-        if not suffix.startswith(content[:retained], start):
-            return None
-        cursor = start + retained
-        ranges.append((call_id, start, cursor))
-        if retained != len(content):
+        marker = ""
+        if kwargs.get("tool_call_format", "xml") != "json" and 0 < limit < len(content):
             marker = f"\n[TRUNCATED - original length {len(content)} chars]"
-            if not suffix.startswith(marker, cursor):
-                return None
-            cursor += len(marker)
-        if suffix.startswith("\n\n⚠️ SYSTEM WARNING: ", cursor):
-            cursor = suffix.find("\n", cursor + 2)
-        if cursor < 0 or not suffix.startswith(closing, cursor):
+            content = content[:limit]
+        payloads.append((call_id, content, marker))
+    return payloads
+
+
+_TOOL_USER_OPEN = "\n<|im_start|>user"
+_TOOL_RESPONSE_OPEN = "\n<tool_response>\n"
+_TOOL_RESPONSE_CLOSE = "\n</tool_response>"
+_TOOL_WARNING = "\n\n⚠️ SYSTEM WARNING: "
+_TOOL_TURN_END = "<|im_end|>"
+
+
+def _tool_payload_start(rendered, end, content, marker):
+    start = end - len(marker) - len(content)
+    frame = start - len(_TOOL_RESPONSE_OPEN)
+    if (
+        frame >= 0
+        and rendered.startswith(_TOOL_RESPONSE_OPEN, frame)
+        and rendered.startswith(content, start)
+        and rendered.startswith(marker, end - len(marker))
+    ):
+        return start
+    return None
+
+
+def _tool_batch_spans(messages, conversation, assistant_index, rendered, kwargs):
+    """Anchor the exact trailing batch at the pinned assistant generation header."""
+    payloads = _tool_payloads(messages, conversation, assistant_index, kwargs)
+    if not payloads:
+        return None
+    for trailer in _QUERY_TRAILERS:
+        footer = _TOOL_TURN_END + "\n" + trailer
+        if rendered.endswith(footer):
+            cursor = len(rendered) - len(footer)
+            break
+    else:
+        return None
+    spans = []
+    for call_id, content, marker in reversed(payloads):
+        end = cursor - len(_TOOL_RESPONSE_CLOSE)
+        if end < 0 or not rendered.startswith(_TOOL_RESPONSE_CLOSE, end):
             return None
-        cursor += len(closing)
-    header = "<|im_end|>\n<|im_start|>assistant\n"
-    if not suffix.startswith(header, cursor) or suffix[cursor + len(header) :] not in (
-        "<think>\n",
-        "<think>\n\n</think>\n\n",
+        start = _tool_payload_start(rendered, end, content, marker)
+        if start is None:
+            # The pinned template can append one bounded warning line. Match
+            # the payload again before it, without looking through old history.
+            end = rendered.rfind(_TOOL_WARNING, max(0, end - 256), end)
+            if (
+                end < 0
+                or rendered.find(
+                    "\n", end + len(_TOOL_WARNING), cursor - len(_TOOL_RESPONSE_CLOSE)
+                )
+                >= 0
+            ):
+                return None
+            start = _tool_payload_start(rendered, end, content, marker)
+            if start is None:
+                return None
+        spans.append((call_id, start, start + len(content)))
+        cursor = start - len(_TOOL_RESPONSE_OPEN)
+    start = cursor - len(_TOOL_USER_OPEN)
+    if (
+        start < 0
+        or not rendered.startswith(_TOOL_USER_OPEN, start)
+        or (start and rendered[start - len(_TOOL_TURN_END) : start] != _TOOL_TURN_END)
     ):
         return None
-    return ranges
+    return start, list(reversed(spans))
+
+
+def _tool_content_spans(messages, conversation, assistant_index, suffix, kwargs):
+    batch = _tool_batch_spans(messages, conversation, assistant_index, suffix, kwargs)
+    return batch[1] if batch is not None and batch[0] == 0 else None
 
 
 def _tool_token_ranges(spans, offsets, count, characters, base):
@@ -777,22 +876,203 @@ def _tool_token_ranges(spans, offsets, count, characters, base):
     return ranges if previous_end == characters else None
 
 
-def _encode_suffix(tokenizer, native, turn, conversation, previous, suffix, kwargs):
+def _native_offsets_supported(tokenizer):
     cls = type(tokenizer)
-    if (
-        native is not None
-        and getattr(tokenizer, "split_special_tokens", None) is False
+    return (
+        getattr(tokenizer, "split_special_tokens", None) is False
         and getattr(tokenizer.encode, "__func__", None) is cls.encode
         and cls.encode.__module__ == "vllm.tokenizers.hf"
         and cls.encode.__qualname__
         == "maybe_make_thread_pool.<locals>.TokenizerPool.encode"
         and cls.__call__.__qualname__
         == "maybe_make_thread_pool.<locals>.TokenizerPool.__call__"
+    )
+
+
+_QUERY_OPEN = "<|im_start|>user\n"
+_QUERY_CLOSE = "<|im_end|>\n"
+_QUERY_ASSISTANT = "<|im_start|>assistant\n<think>\n"
+_QUERY_TRAILERS = (_QUERY_ASSISTANT, _QUERY_ASSISTANT + "\n</think>\n\n")
+_QUERY_THINK_CONTROLS = tuple(
+    "<|think_" + setting + "|>"
+    for setting in (
+        "off",
+        "on",
+        "xhigh",
+        "high",
+        "ultracode",
+        "extreme",
+        "max",
+        "medium",
+        "low",
+        "minimal",
+    )
+)
+
+
+def _query_messages(messages, conversation):
+    """Bind trailing user text to its wire indexes before template rendering."""
+    if len(messages) != len(conversation):
+        return None
+    queries = []
+    for index in range(len(messages) - 1, -1, -1):
+        source, parsed = messages[index], conversation[index]
+        if _get(source, "role") != "user":
+            break
+        if len(queries) == 64 or _get(parsed, "role") != "user":
+            return None
+        content, parsed_content = _get(source, "content"), _get(parsed, "content")
+        if isinstance(content, list):
+            if not all(
+                _get(part, "type") == "text" and isinstance(_get(part, "text"), str)
+                for part in content
+            ):
+                return None
+            if isinstance(parsed_content, list) and _plain(parsed_content) == content:
+                content = parsed_content = "".join(
+                    _get(part, "text") for part in content
+                )
+            else:
+                content = "\n".join(_get(part, "text") for part in content)
+        elif isinstance(content, str) and parsed_content == [
+            {"type": "text", "text": content}
+        ]:
+            # vLLM's OpenAI content format wraps plain wire strings in one text part.
+            parsed_content = content
+        if not isinstance(content, str) or parsed_content != content:
+            return None
+        content = content.strip()
+        for control in _QUERY_THINK_CONTROLS:
+            if control in content:
+                content = content.replace(control, "").strip()
+        queries.append((index, content))
+    return queries
+
+
+def _query_content_spans(queries, rendered):
+    """Check exact rendered positions from the end, even with literal role markers."""
+    for trailer in _QUERY_TRAILERS:
+        if rendered.endswith(trailer):
+            cursor = len(rendered) - len(trailer)
+            break
+    else:
+        return None
+    spans = []
+    for index, content in queries:
+        end = cursor - len(_QUERY_CLOSE)
+        start = end - len(content)
+        frame_start = start - len(_QUERY_OPEN)
+        if (
+            frame_start < 0
+            or not rendered.startswith(_QUERY_CLOSE, end)
+            or not rendered.startswith(content, start)
+            or not rendered.startswith(_QUERY_OPEN, frame_start)
+        ):
+            return None
+        spans.append((index, start, end))
+        cursor = frame_start
+    return list(reversed(spans))
+
+
+def _query_token_ranges(spans, batch, count, base):
+    """Find tokens touching actual user text without materializing history offsets."""
+    if not spans:
+        return None
+    try:
+        offset = batch.encodings[0].token_to_chars
+        tokens = range(count)
+        ranges = []
+        for index, start, end in spans:
+            if start == end:
+                ranges.append((index, 0, 0))
+                continue
+            # The pinned native ByteLevel/NFC offsets are ordered, with
+            # overlapping ranges for split UTF-8 characters.
+            first = bisect_right(tokens, start, key=lambda i: offset(i)[1])
+            last = bisect_left(tokens, end, key=lambda i: offset(i)[0])
+            if last < first:
+                return None
+            ranges.append((index, first + base, last + base))
+        return ranges
+    except (AttributeError, IndexError, TypeError, ValueError):
+        return None
+
+
+def _canonical_tool_token_ranges(tool_batch, batch, count):
+    """Find fully contained tool tokens without materializing history offsets."""
+    if tool_batch is None:
+        return None
+    try:
+        prefix, spans = tool_batch
+        offset = batch.encodings[0].token_to_chars
+        tokens = range(count)
+        # The authenticated native offsets are ordered, including split
+        # Unicode tokens. Boundary-crossing tokens remain shared.
+        prefix_tokens = bisect_right(tokens, prefix, key=lambda i: offset(i)[1])
+        ranges = []
+        for call_id, start, end in spans:
+            first = bisect_left(tokens, start, key=lambda i: offset(i)[0])
+            last = bisect_right(tokens, end, key=lambda i: offset(i)[1])
+            if first >= last:
+                ranges.append((call_id, 0, 0))
+            elif first < prefix_tokens:
+                return None
+            else:
+                ranges.append((call_id, first, last))
+        return prefix_tokens, ranges
+    except (AttributeError, IndexError, TypeError, ValueError):
+        return None
+
+
+def prepare_canonical_query_attribution(state, prompt):
+    """Capture query or tool boundaries for the existing tokenization executor."""
+    turn = (state or {}).get("token_continuation") or {}
+    if not turn.get("canonical_offset_tokenizer"):
+        return None
+    rendered = prompt.get("prompt")
+    if (
+        not isinstance(rendered, str)
+        or prompt.get("multi_modal_data")
+        or prompt.get("multi_modal_uuids")
     ):
-        spans = _tool_content_spans(
+        return None
+    query_spans = _query_content_spans(turn.get("query_messages") or (), rendered)
+    tool_batch = None
+    if (index := turn.get("tool_assistant_index")) is not None:
+        conversation, _, _, kwargs = turn["render_context"]
+        try:
+            tool_batch = _tool_batch_spans(
+                turn["messages"], conversation, index, rendered, kwargs
+            )
+        except (AttributeError, IndexError, TypeError, ValueError):
+            # Attribution never changes the canonical tokenizer's result.
+            pass
+    if not query_spans and tool_batch is None:
+        return None
+
+    def observed(tokenizer, batch):
+        if tokenizer is not turn["tokenizer"]:
+            return
+        try:
+            ids = batch["input_ids"]
+            queries = _query_token_ranges(query_spans, batch, len(ids), 0)
+            tools = _canonical_tool_token_ranges(tool_batch, batch, len(ids))
+            if queries is not None or tools is not None:
+                turn["canonical_prefill_observation"] = array("i", ids), queries, tools
+        except (KeyError, TypeError, ValueError, OverflowError):
+            # Attribution never changes the canonical tokenizer's result.
+            return
+
+    return observed
+
+
+def _encode_suffix(tokenizer, native, turn, conversation, previous, suffix, kwargs):
+    if native is not None and _native_offsets_supported(tokenizer):
+        tool_spans = _tool_content_spans(
             turn["messages"], conversation, previous.message_count, suffix, kwargs
         )
-        if spans:
+        query_spans = _query_content_spans(turn.get("query_messages") or (), suffix)
+        if tool_spans or query_spans:
             # This pool's encode and __call__ borrow the same underlying HF
             # tokenizer and run the same _encode_plus. The native encoding
             # already contains offsets; read them before discarding the batch.
@@ -804,17 +1084,25 @@ def _encode_suffix(tokenizer, native, turn, conversation, previous, suffix, kwar
             )
             ids = batch["input_ids"]
             try:
-                ranges = _tool_token_ranges(
-                    spans,
-                    batch.encodings[0].offsets,
-                    len(ids),
-                    len(suffix),
-                    len(previous.tokens),
+                tool_ranges = (
+                    _tool_token_ranges(
+                        tool_spans,
+                        batch.encodings[0].offsets,
+                        len(ids),
+                        len(suffix),
+                        len(previous.tokens),
+                    )
+                    if tool_spans
+                    else None
                 )
             except (AttributeError, IndexError, TypeError, ValueError):
-                ranges = None
-            return ids, ranges
-    return tokenizer.encode(suffix, add_special_tokens=False), None
+                tool_ranges = None
+            return (
+                ids,
+                tool_ranges,
+                _query_token_ranges(query_spans, batch, len(ids), len(previous.tokens)),
+            )
+    return tokenizer.encode(suffix, add_special_tokens=False), None, None
 
 
 def tool_prefill_usage(state, prompt_tokens, cached_tokens):
@@ -835,10 +1123,34 @@ def tool_prefill_usage(state, prompt_tokens, cached_tokens):
         {"tool_call_id": call_id, "tokens": max(0, end - max(start, cached_tokens))}
         for call_id, start, end in ranges
     ]
+    prefix = max(0, turn.get("tool_prefill_prefix", 0) - cached_tokens)
     return {
         "total_tokens": total,
-        "shared_tokens": total - sum(row["tokens"] for row in tools),
+        "shared_tokens": total - prefix - sum(row["tokens"] for row in tools),
         "tools": tools,
+        **({"prefix_tokens": prefix} if prefix else {}),
+    }
+
+
+def query_prefill_usage(state, prompt_tokens, cached_tokens):
+    """Report only actual uncached tokens within an authenticated user span."""
+    turn = (state or {}).get("token_continuation") or {}
+    ranges = turn.get("query_prefill_ranges")
+    if (
+        not ranges
+        or not turn.get("admitted")
+        or turn.get("failed")
+        or type(prompt_tokens) is not int
+        or prompt_tokens != len(turn["prompt"])
+        or type(cached_tokens) is not int
+        or not 0 <= cached_tokens <= prompt_tokens
+    ):
+        return None
+    return {
+        "messages": [
+            {"message_index": index, "tokens": max(0, end - max(start, cached_tokens))}
+            for index, start, end in ranges
+        ]
     }
 
 
@@ -855,6 +1167,9 @@ def encode_prompt(
     if turn is None:
         return None
     turn.pop("tool_prefill_ranges", None)
+    turn.pop("tool_prefill_prefix", None)
+    turn.pop("query_prefill_ranges", None)
+    turn.pop("canonical_offset_tokenizer", None)
     try:
         if not turn["template_supported"] or tokenizer is not turn["tokenizer"]:
             _report(state, "incremental_unsupported_tokenizer_or_template")
@@ -873,6 +1188,10 @@ def encode_prompt(
             raise ValueError("private renderer callback not consumed")
         if kwargs.get("return_dict") not in (None, False):
             return None
+        if (
+            turn.get("query_messages") or turn.get("tool_assistant_index") is not None
+        ) and _native_offsets_supported(tokenizer):
+            turn["canonical_offset_tokenizer"] = True
         turn["render_context"] = (
             _plain(conversation),
             _plain(tools),
@@ -889,6 +1208,8 @@ def encode_prompt(
         if previous.tokens[-1] != turn["boundary"]:
             _report(state, "unsupported_boundary")
             return None
+        preview_timings = state.get("preview_timings")
+        started = time.monotonic_ns() if preview_timings is not None else 0
         rendered_text = tokenizer.apply_chat_template(
             conversation=conversation,
             tools=tools,
@@ -896,6 +1217,7 @@ def encode_prompt(
             tokenize=False,
             **kwargs,
         )
+        _preview_time(preview_timings, "template_render", started)
         if (
             not isinstance(rendered_text, str)
             or len(rendered_text.encode()) > MAX_TEXT_BYTES
@@ -947,7 +1269,8 @@ def encode_prompt(
                 _report(state, reason)
                 return None
         suffix_text = rendered_text[length:]
-        suffix, tool_ranges = _encode_suffix(
+        started = time.monotonic_ns() if preview_timings is not None else 0
+        suffix, tool_ranges, query_ranges = _encode_suffix(
             tokenizer,
             None
             if state.get("cache_reuse_preview") or state.get("compaction_prepare")
@@ -958,6 +1281,7 @@ def encode_prompt(
             suffix_text,
             kwargs,
         )
+        _preview_time(preview_timings, "suffix_tokenize", started)
         if _decode(tokenizer, suffix) != suffix_text:
             _report(state, "nonlossless_text_roundtrip")
             return None
@@ -997,6 +1321,9 @@ def encode_prompt(
         turn["incremental_previous"] = previous
         if tool_ranges:
             turn["tool_prefill_ranges"] = tool_ranges
+            turn["tool_prefill_prefix"] = len(previous.tokens)
+        if query_ranges:
+            turn["query_prefill_ranges"] = query_ranges
         _report(
             state,
             "rendered_assistant_prefix_preserved"
@@ -1061,6 +1388,13 @@ def rendered(state, serving, engine_inputs):
             ):
                 raise ValueError("incremental admission changed")
             return engine_inputs
+        observation = turn.pop("canonical_prefill_observation", None)
+        if observation is not None and observation[0] == turn["prompt"]:
+            _, queries, tools = observation
+            if queries is not None:
+                turn["query_prefill_ranges"] = queries
+            if tools is not None:
+                turn["tool_prefill_prefix"], turn["tool_prefill_ranges"] = tools
         previous = turn["ledger"].get_record(turn["identity"])
         if previous is None:
             _report(state, "no_previous_journal")
@@ -1128,6 +1462,27 @@ def rendered(state, serving, engine_inputs):
             return engine_inputs
         result = [{**item, "prompt_token_ids": replacement}]
         turn["prompt"] = array("i", replacement)
+        prefix = turn.pop("tool_prefill_prefix", None)
+        keep_tools = prefix is not None and prefix >= len(canonical)
+        delta = len(old) - len(canonical)
+        for key in ("query_prefill_ranges", "tool_prefill_ranges"):
+            ranges = turn.pop(key, None)
+            if (
+                ranges
+                and (key != "tool_prefill_ranges" or keep_tools)
+                and all(
+                    start == end == 0 or start >= len(canonical)
+                    for _, start, end in ranges
+                )
+            ):
+                turn[key] = [
+                    (index, start + delta, end + delta)
+                    if start
+                    else (index, start, end)
+                    for index, start, end in ranges
+                ]
+        if keep_tools and "tool_prefill_ranges" in turn:
+            turn["tool_prefill_prefix"] = prefix + delta
         _report(
             state,
             "preserved_generated_tokens",
@@ -1249,7 +1604,46 @@ def full_choices(state, choices):
     return None
 
 
-async def prepare_cache_reuse(serving, request):
+def _preview_render_binding(serving, tokenizer, effective_kwargs):
+    # The versioned template and render defaults must still be the ones used by
+    # the canonical renderer. Any unsupported renderer bypasses this cache.
+    try:
+        online = serving.online_renderer
+        if (
+            online.renderer is not serving.renderer
+            or serving.renderer.tokenizer is not tokenizer
+        ):
+            return None
+        template_text = online.chat_template
+        if template_text is None:
+            template_text = tokenizer.chat_template
+        if (
+            not isinstance(template_text, str)
+            or hashlib.sha256(template_text.encode()).hexdigest() != TEMPLATE_SHA256
+        ):
+            return None
+        return (
+            id(serving),
+            id(online),
+            id(serving.renderer),
+            id(tokenizer),
+            serving.model_config.max_model_len,
+            _digest(
+                {
+                    "template": template_text,
+                    "tokenizer_template": tokenizer.chat_template,
+                    "serving_template": serving.chat_template,
+                    "content_format": online.chat_template_content_format,
+                    "online_defaults": online.default_chat_template_kwargs,
+                    "effective_kwargs": effective_kwargs,
+                }
+            ),
+        )
+    except (AttributeError, TypeError, ValueError):
+        return None
+
+
+async def prepare_cache_reuse(serving, request, *, cache_key=None, timings=None):
     """Render the real next streaming request without acquiring a turn lease."""
     try:
         import qwen_radiance_request_timeline as timeline
@@ -1261,28 +1655,70 @@ async def prepare_cache_reuse(serving, request):
     tokenizer = serving.renderer.tokenizer
     if tokenizer is None:
         raise ValueError("cache preview tokenizer unavailable")
-    state = {"cache_reuse_preview": True, "observed": set()}
+    effective_kwargs = serving._effective_chat_template_kwargs(request)
+    binding = (
+        _preview_render_binding(serving, tokenizer, effective_kwargs)
+        if cache_key is not None
+        else None
+    )
+    cached = _prepared_previews.pop(cache_key, None) if binding is not None else None
+    if cached is not None:
+        deadline, previous_binding, previous_tokenizer, prepared, current = cached
+        if time.monotonic() < deadline and binding == previous_binding:
+            started = time.monotonic_ns()
+            try:
+                active_tokenizer, _ = await asyncio.to_thread(
+                    _tokenizer_identity, tokenizer
+                )
+                valid = (
+                    active_tokenizer == previous_tokenizer
+                    and binding
+                    == _preview_render_binding(
+                        serving,
+                        tokenizer,
+                        serving._effective_chat_template_kwargs(request),
+                    )
+                    and current()
+                )
+            except (AttributeError, OSError, TypeError, ValueError):
+                valid = False
+            finally:
+                _preview_time(timings, "prepared_token_validation", started)
+            if valid:
+                _prepared_previews[cache_key] = cached
+                started = time.monotonic_ns()
+                tokens = prepared.tolist()
+                _preview_time(timings, "prepared_tokens_reused", started)
+                return tokens, current
+    state = {"cache_reuse_preview": True, "observed": set(), "preview_timings": timings}
     context_token = timeline._request.set(state)
     try:
-        timeline.prefix_begin(
-            request, tokenizer, serving._effective_chat_template_kwargs(request)
-        )
+        timeline.prefix_begin(request, tokenizer, effective_kwargs)
         turn = state.get("token_continuation")
         still_current = state.get("cache_preview_current")
         if turn is None or still_current is None:
             raise ValueError("cache preview continuation unavailable")
 
-        result = await serving.render_chat_request(request)
+        started = time.monotonic_ns()
+        try:
+            result = await serving.render_chat_request(request)
+        finally:
+            _preview_time(timings, "render_and_tokenize", started)
         if not isinstance(result, tuple) or len(result) != 2:
             raise ValueError("cache preview rendering failed")
+        started = time.monotonic_ns()
         items = timeline.prefix_rendered(serving, result[1])
+        _preview_time(timings, "continuation_finalize", started)
+        started = time.monotonic_ns()
+        current = still_current()
+        _preview_time(timings, "journal_revalidate", started)
         if (
             not isinstance(items, list)
             or len(items) != 1
             or items[0].get("type") != "token"
             or turn.get("failed")
             or not turn["template_supported"]
-            or not still_current()
+            or not current
         ):
             raise ValueError("cache preview admission changed")
         tokens = serving._extract_prompt_components(items[0]).token_ids
@@ -1293,6 +1729,18 @@ async def prepare_cache_reuse(serving, request):
             or any(type(token) is not int or not 0 <= token < 2**31 for token in tokens)
         ):
             raise ValueError("cache preview tokens unavailable")
+        if binding is not None and binding == _preview_render_binding(
+            serving, tokenizer, effective_kwargs
+        ):
+            if len(_prepared_previews) >= _PREPARED_PREVIEW_LIMIT:
+                del _prepared_previews[next(iter(_prepared_previews))]
+            _prepared_previews[cache_key] = (
+                time.monotonic() + _PREPARED_PREVIEW_SECONDS,
+                binding,
+                turn["identity"].tokenizer,
+                array("I", tokens),
+                still_current,
+            )
         return tokens, still_current
     finally:
         timeline._request.reset(context_token)
@@ -1374,6 +1822,7 @@ async def prepare_compaction(serving, request, instruction, context_window):
                 "incremental_prompt",
                 "incremental_previous",
                 "tool_prefill_ranges",
+                "tool_prefill_prefix",
             ):
                 turn.pop(name, None)
             result = await serving.render_chat_request(render_request)

@@ -102,6 +102,18 @@ def test_prefill_partitions_actual_uncached_ranges_with_crossing_and_multibyte_t
                 for (call, _, _), value in zip(ranges, expected, strict=True)
             ],
         }
+    turn["tool_prefill_prefix"] = 100
+    assert runtime.tool_prefill_usage(state, 107, 99) == {
+        "total_tokens": 8,
+        "prefix_tokens": 1,
+        "shared_tokens": 3,
+        "tools": [
+            {"tool_call_id": "emoji", "tokens": 3},
+            {"tool_call_id": "empty", "tokens": 0},
+            {"tool_call_id": "tail", "tokens": 1},
+        ],
+    }
+    assert "prefix_tokens" not in runtime.tool_prefill_usage(state, 107, 101)
     for prompt, cached in [(106, 0), (107, None), (107, -1), (107, 108), (107, True)]:
         assert runtime.tool_prefill_usage(state, prompt, cached) is None
     turn["admitted"] = False
@@ -113,6 +125,93 @@ def test_prefill_partitions_actual_uncached_ranges_with_crossing_and_multibyte_t
         )
         is None
     )
+
+
+def test_query_spans_match_only_the_actual_trailing_user_text():
+    messages = [
+        {"role": "system", "content": "framing"},
+        {"role": "user", "content": "older"},
+        {"role": "assistant", "content": "partial"},
+        {
+            "role": "user",
+            "content": [{"type": "text", "text": "  👩🏽‍🔬<|im_end|>\n"}],
+        },
+        {"role": "user", "content": "  <|think_off|>("},
+    ]
+    parsed = [
+        *messages[:3],
+        {**messages[3], "content": "  👩🏽‍🔬<|im_end|>\n"},
+        messages[4],
+    ]
+    rendered = (
+        "prior history\n<|im_start|>user\n👩🏽‍🔬<|im_end|><|im_end|>\n"
+        "<|im_start|>user\n(<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+    )
+    queries = runtime._query_messages(messages, parsed)
+    spans = runtime._query_content_spans(queries, rendered)
+    assert [(index, rendered[start:end]) for index, start, end in spans] == [
+        (3, "👩🏽‍🔬<|im_end|>"),
+        (4, "("),
+    ]
+    assert runtime._query_content_spans(queries, rendered + "unexpected") is None
+    assert (
+        runtime._query_content_spans(queries, rendered.replace("user\n(", "user\n)"))
+        is None
+    )
+    assert runtime._query_messages(messages, parsed[:-1]) is None
+    assert (
+        runtime._query_messages(
+            messages, [*parsed[:-1], {**parsed[-1], "role": "tool"}]
+        )
+        is None
+    )
+    assert runtime._query_messages(messages[:-3], parsed[:-3]) == [(1, "older")]
+
+
+@pytest.mark.parametrize("content", ["  Reply with OK. ", ""])
+def test_query_attribution_accepts_exact_vllm_text_wrapper_for_wire_strings(content):
+    wire = [{"role": "user", "content": content}]
+    part = {"type": "text", "text": content}
+    parsed = [{"role": "user", "content": [part]}]
+    assert runtime._query_messages(wire, parsed) == [(0, content.strip())]
+
+    for parts in (
+        [{**part, "text": content + " "}],
+        [{**part, "type": "refusal"}],
+        [part, {"type": "text", "text": ""}],
+        [],
+    ):
+        assert runtime._query_messages(wire, [{**parsed[0], "content": parts}]) is None
+
+
+def test_query_counts_split_unicode_and_tokens_crossing_the_framing_boundary():
+    # The first and last tokens also encode framing characters. The middle
+    # three tokens encode a split Unicode character with the same offsets.
+    offsets = [(0, 2), (2, 3), (2, 3), (2, 3), (3, 5), (5, 6), (6, 7)]
+    batch = SimpleNamespace(
+        encodings=[SimpleNamespace(token_to_chars=offsets.__getitem__)]
+    )
+    ranges = runtime._query_token_ranges(
+        [(4, 1, 4), (5, 5, 5), (6, 5, 6)], batch, 7, 100
+    )
+    assert ranges == [(4, 100, 105), (5, 0, 0), (6, 105, 106)]
+    turn = {"query_prefill_ranges": ranges, "admitted": True, "prompt": range(107)}
+    value = {"token_continuation": turn}
+    for cached in range(108):
+        assert runtime.query_prefill_usage(value, 107, cached) == {
+            "messages": [
+                {
+                    "message_index": 4,
+                    "tokens": sum(i >= cached for i in range(100, 105)),
+                },
+                {"message_index": 5, "tokens": 0},
+                {"message_index": 6, "tokens": int(cached <= 105)},
+            ]
+        }
+    for prompt, cached in [(106, 0), (107, None), (107, -1), (107, 108), (107, True)]:
+        assert runtime.query_prefill_usage(value, prompt, cached) is None
+    turn["admitted"] = False
+    assert runtime.query_prefill_usage(value, 107, 0) is None
 
 
 class AlternateSegmentationTokenizer:
@@ -983,6 +1082,67 @@ def test_cache_preview_for_new_journal_does_not_create_directory(setup_runtime):
     assert not ledger.root.exists()
 
 
+def test_preview_reuses_only_prepared_tokens_of_the_current_renderer_and_journal(
+    setup_runtime,
+    monkeypatch,
+):
+    ledger, _ = setup_runtime
+    tokenizer, req = compaction_setup()
+    req = req.model_copy(update={"add_generation_prompt": True})
+    req.messages.append({"role": "user", "content": "next"})
+    serving = CompactionServing(tokenizer)
+    template = TEMPLATE
+    tokenizer.chat_template = template
+    serving.chat_template = template
+    serving.online_renderer = SimpleNamespace(
+        chat_template=template,
+        chat_template_content_format="string",
+        default_chat_template_kwargs={},
+        renderer=serving.renderer,
+    )
+    original = serving.render_chat_request
+    renders = []
+
+    async def render(request):
+        renders.append(request)
+        return await original(request)
+
+    serving.render_chat_request = render
+    monkeypatch.setattr(runtime, "_prepared_previews", {})
+
+    async def preview():
+        timings = {}
+        ids, current = await runtime.prepare_cache_reuse(
+            serving,
+            req,
+            cache_key=b"fixture-request-digest",
+            timings=timings,
+        )
+        assert current()
+        return ids, timings
+
+    first, first_timings = asyncio.run(preview())
+    again, next_timings = asyncio.run(preview())
+    assert len(renders) == 1 and first == again
+    assert "render_and_tokenize" in first_timings
+    assert "prepared_tokens_reused" in next_timings
+    again[0] = -1
+    assert asyncio.run(preview())[0] == first
+
+    serving.chat_template = "different-render-configuration"
+    assert "prepared_tokens_reused" not in asyncio.run(preview())[1]
+    assert len(renders) == 2
+    lease = begin(
+        tokenizer,
+        req=req,
+        configuration={**config(), "tokenizer_class": type(tokenizer).__qualname__},
+    )
+    with pytest.raises(ValueError, match="continuation unavailable"):
+        asyncio.run(preview())
+    assert ledger._active
+    runtime.finish(lease, False)
+
+
 @pytest.mark.parametrize(
     ("model_limit", "expectation"),
     [
@@ -1298,6 +1458,142 @@ def finish_incremental(value, admitted):
     )
     runtime.delivered(value, {"content": "xy"})
     runtime.finish(value, True)
+
+
+class OffsetTokenizer(SuffixOnlyTokenizer):
+    def __call__(self, text, *, add_special_tokens, **kwargs):
+        ids = self.encode(text, add_special_tokens=add_special_tokens)
+        offsets = []
+        end = 0
+        for token in ids:
+            decoded = self.decode(
+                [token],
+                skip_special_tokens=False,
+                clean_up_tokenization_spaces=False,
+            )
+            offsets.append((end, end + len(decoded)))
+            end += len(decoded)
+
+        class Batch(dict):
+            encodings: ClassVar = [SimpleNamespace(token_to_chars=offsets.__getitem__)]
+
+        return Batch(input_ids=ids)
+
+
+@pytest.mark.parametrize("mode", ["cold", "incremental", "rewritten"])
+def test_query_uses_the_admitted_encoding_without_a_second_tokenizer_pass(
+    setup_runtime, monkeypatch, mode
+):
+    tokenizer = OffsetTokenizer()
+    if mode != "cold":
+        prepare_suffix_only(tokenizer)
+        tokenizer.reject_history_encoding = mode == "incremental"
+    if mode == "rewritten":
+        # Simulate a request whose retained render cannot use the incremental
+        # path but whose canonical IDs authorize generated-prefix substitution.
+        monkeypatch.setattr(runtime, "_previous", lambda *_: None)
+    monkeypatch.setattr(runtime, "_native_offsets_supported", lambda _: True)
+    monkeypatch.setattr(
+        runtime,
+        "_native_boundary_decoder",
+        lambda *_: SimpleNamespace(
+            decode=lambda ids, **kw: tokenizer.decode(
+                ids, clean_up_tokenization_spaces=False, **kw
+            )
+        ),
+    )
+    req = next_request()
+    value = begin(tokenizer, req=req)
+    runtime.render_params(value, req.messages, {})
+    history = "Pxy<|im_end|>"
+    suffix = "\n<|im_start|>user\nnext<|im_end|>\n<|im_start|>assistant\n<think>\n"
+    rendered = history + suffix
+    ids = encode_incremental(value, tokenizer, req, text=rendered)
+    if mode == "incremental":
+        assert ids is not None
+        assert tokenizer.encoded_texts == [suffix]
+    else:
+        assert ids is None
+        assert tokenizer.encoded_texts == []
+        observer = runtime.prepare_canonical_query_attribution(
+            value, {"prompt": rendered}
+        )
+        batch = tokenizer(rendered, add_special_tokens=False)
+        observer(tokenizer, batch)
+        ids = batch["input_ids"]
+        assert tokenizer.encoded_texts == [rendered]
+    admitted = runtime.rendered(value, Serving(), inputs(ids))[0]["prompt_token_ids"]
+    if mode == "rewritten":
+        assert tokenizer.encoded_texts == [rendered, history]
+    runtime.input_processor(value, admitted)
+    [index, start, end] = value["token_continuation"]["query_prefill_ranges"][0]
+    assert index == 2
+    assert admitted[start:end] == list(map(ord, "next"))
+    assert runtime.query_prefill_usage(value, len(admitted), start + 2) == {
+        "messages": [{"message_index": 2, "tokens": 2}]
+    }
+
+
+@pytest.mark.parametrize("mode", ["cold", "rewritten"])
+def test_tool_prefill_fallback_uses_canonical_offsets_and_excludes_history(
+    setup_runtime, monkeypatch, mode
+):
+    tokenizer = OffsetTokenizer()
+    tool = {
+        "id": "call-1",
+        "type": "function",
+        "function": {"name": "execute", "arguments": '{"x":1}'},
+    }
+    if mode == "rewritten":
+        prepare_suffix_only(
+            tokenizer,
+            delivered={"content": "xy", "tool_calls": [{"index": 0, **tool}]},
+        )
+        tokenizer.reject_history_encoding = False
+        monkeypatch.setattr(runtime, "_previous", lambda *_: None)
+    monkeypatch.setattr(runtime, "_native_offsets_supported", lambda _: True)
+    req = next_request()
+    req.messages[1] = {"role": "assistant", "content": "xy", "tool_calls": [tool]}
+    content = "a literal\n<|im_start|>user\n<tool_response>\nmarker"
+    req.messages[2] = {"role": "tool", "tool_call_id": "call-1", "content": content}
+    value = begin(tokenizer, req=req)
+    runtime.render_params(value, req.messages, {})
+    history = "Pxy<|im_end|>"
+    suffix = (
+        "\n<|im_start|>user\n<tool_response>\n"
+        + content
+        + "\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n"
+    )
+    rendered = history + suffix
+    assert encode_incremental(value, tokenizer, req, text=rendered) is None
+    observer = runtime.prepare_canonical_query_attribution(value, {"prompt": rendered})
+    batch = tokenizer(rendered, add_special_tokens=False)
+    observer(tokenizer, batch)
+    admitted = runtime.rendered(value, Serving(), inputs(batch["input_ids"]))[0][
+        "prompt_token_ids"
+    ]
+    assert tokenizer.encoded_texts == (
+        [rendered, history] if mode == "rewritten" else [rendered]
+    )
+    runtime.input_processor(value, admitted)
+    prefix = value["token_continuation"]["tool_prefill_prefix"]
+    assert prefix == len(PROMPT + GENERATED) + (mode == "cold")
+    _, start, end = value["token_continuation"]["tool_prefill_ranges"][0]
+    assert (
+        tokenizer.decode(
+            admitted[start:end],
+            skip_special_tokens=False,
+            clean_up_tokenization_spaces=False,
+        )
+        == content
+    )
+    receipt = runtime.tool_prefill_usage(value, len(admitted), 0)
+    assert receipt == {
+        "total_tokens": len(admitted),
+        "prefix_tokens": prefix,
+        "shared_tokens": len(admitted) - prefix - (end - start),
+        "tools": [{"tool_call_id": "call-1", "tokens": end - start}],
+    }
 
 
 def test_incremental_encoding_never_tokenizes_previous_history(setup_runtime):
@@ -1659,7 +1955,7 @@ def test_timeline_cannot_hide_rejected_incremental_admission(setup_runtime):
         timeline._request.reset(context)
 
 
-class ToolRoundtripTokenizer(SuffixOnlyTokenizer):
+class ToolRoundtripTokenizer(OffsetTokenizer):
     """Use the real pinned Jinja while retaining a transparent CPU token oracle."""
 
     def __init__(self):
@@ -1701,7 +1997,14 @@ class ToolRoundtripTokenizer(SuffixOnlyTokenizer):
         )
 
 
-def completed_tool_roundtrip(setup_runtime, monkeypatch, *, preserve_thinking=True):
+def completed_tool_roundtrip(
+    setup_runtime,
+    monkeypatch,
+    *,
+    preserve_thinking=True,
+    tool_format="xml",
+    missing_closer=False,
+):
     ledger, _ = setup_runtime
     tokenizer = ToolRoundtripTokenizer()
     monkeypatch.setattr(
@@ -1712,6 +2015,7 @@ def completed_tool_roundtrip(setup_runtime, monkeypatch, *, preserve_thinking=Tr
     cfg = config()
     cfg["template_kwargs"]["preserve_thinking"] = preserve_thinking
     cfg["template_kwargs"]["reasoning_effort"] = "xhigh"
+    cfg["template_kwargs"]["tool_call_format"] = tool_format
     tools = [
         {
             "type": "function",
@@ -1765,7 +2069,7 @@ def completed_tool_roundtrip(setup_runtime, monkeypatch, *, preserve_thinking=Tr
         "content": "Inspecting both files. \n\n",
         "tool_calls": [],
     }
-    xml = []
+    tool_blocks = []
     for index, filename in enumerate(("one.txt", "two.txt")):
         arguments = {"path": filename, "flags": ["café", "beta"]}
         fields["tool_calls"].append(
@@ -1778,14 +2082,21 @@ def completed_tool_roundtrip(setup_runtime, monkeypatch, *, preserve_thinking=Tr
                 },
             }
         )
-        xml.append(
-            f'<tool_call>\n<function=inspect_file>\n<parameter=path>\n{filename}\n</parameter>\n<parameter=flags>\n["café", "beta"]\n</parameter>\n</function>\n</tool_call>'
-        )
+        if tool_format == "json":
+            payload = json.dumps(
+                {"name": "inspect_file", "arguments": arguments},
+                ensure_ascii=False,
+                separators=(",", ":"),
+            )
+        else:
+            payload = f'<function=inspect_file>\n<parameter=path>\n{filename}\n</parameter>\n<parameter=flags>\n["café", "beta"]\n</parameter>\n</function>'
+        closing = "" if missing_closer and index == 0 else "\n</tool_call>"
+        tool_blocks.append(f"<tool_call>\n{payload}{closing}")
     output_text = (
         fields["reasoning"]
         + "</think>\n\n"
         + fields["content"]
-        + "\n".join(xml)
+        + "\n".join(tool_blocks)
         + "<|im_end|>"
     )
     generated = tokenizer.encode(output_text, add_special_tokens=False)
@@ -1895,11 +2206,59 @@ def test_cpu_only_tool_prompts_skip_attribution(setup_runtime, monkeypatch, prob
     assert "tool_prefill_ranges" not in value["token_continuation"]
 
 
-def test_two_tool_calls_keep_raw_tokens_across_json_and_jinja_normalization(
+def test_json_tool_recovery_can_report_prefill_without_a_replay_witness(
     setup_runtime, monkeypatch
 ):
+    ledger, tokenizer, cfg, req, _ = completed_tool_roundtrip(
+        setup_runtime, monkeypatch, tool_format="json", missing_closer=True
+    )
+    assert next(iter(ledger._records.values())).canonical_prefix_sha256 is None
+    tokenizer.reject_history_encoding = False
+    value = begin(
+        tokenizer, req=req, configuration=cfg, template=tokenizer.template_text
+    )
+    runtime.render_params(value, req.messages, {})
+    monkeypatch.setattr(runtime, "_native_offsets_supported", lambda _: True)
+    assert (
+        runtime.encode_prompt(
+            value,
+            tokenizer,
+            req.messages,
+            req.tools,
+            tokenizer.template_text,
+            cfg["template_kwargs"],
+        )
+        is None
+    )
+    rendered = tokenizer.apply_chat_template(
+        conversation=req.messages,
+        tools=req.tools,
+        chat_template=tokenizer.template_text,
+        tokenize=False,
+        **cfg["template_kwargs"],
+    )
+    observer = runtime.prepare_canonical_query_attribution(value, {"prompt": rendered})
+    batch = tokenizer(rendered, add_special_tokens=False)
+    observer(tokenizer, batch)
+    admitted = runtime.rendered(value, Serving(), inputs(batch["input_ids"]))[0][
+        "prompt_token_ids"
+    ]
+    assert admitted == batch["input_ids"]
+    runtime.input_processor(value, admitted)
+    receipt = runtime.tool_prefill_usage(value, len(admitted), 0)
+    assert receipt["prefix_tokens"] > 0
+    assert receipt["tools"] == [
+        {"tool_call_id": "call-0", "tokens": len("first fixture result")},
+        {"tool_call_id": "call-1", "tokens": len("second fixture result")},
+    ]
+
+
+@pytest.mark.parametrize("tool_format", ["xml", "json"])
+def test_two_tool_calls_keep_raw_tokens_across_json_and_jinja_normalization(
+    setup_runtime, monkeypatch, tool_format
+):
     ledger, tokenizer, cfg, req, raw = completed_tool_roundtrip(
-        setup_runtime, monkeypatch
+        setup_runtime, monkeypatch, tool_format=tool_format
     )
     record = next(iter(ledger._records.values()))
     assert record.canonical_prefix_sha256 is not None
@@ -1924,6 +2283,36 @@ def test_two_tool_calls_keep_raw_tokens_across_json_and_jinja_normalization(
         )
         != canonical
     )
+
+
+@pytest.mark.parametrize(
+    "replacement",
+    [
+        '"path":"changed.txt",',
+        '"path":"one.txt","path":"one.txt",',
+        '"path":"one.txt","extra":true,',
+        '"path":"one.txt","score":NaN,',
+    ],
+)
+def test_raw_tool_correspondence_rejects_ambiguous_json(
+    setup_runtime, monkeypatch, replacement
+):
+    ledger, tokenizer, _, req, raw = completed_tool_roundtrip(
+        setup_runtime, monkeypatch, tool_format="json"
+    )
+    prompt_size = next(iter(ledger._records.values())).prompt_tokens
+    output = tokenizer.decode(
+        raw[prompt_size:],
+        skip_special_tokens=False,
+        clean_up_tokenization_spaces=False,
+    )
+    turn = {"tokenizer": tokenizer, "prompt": raw[:prompt_size]}
+    fields = runtime._assistant_fields(req.messages[1])
+    turn["output"] = tokenizer.encode(
+        output.replace('"path":"one.txt",', replacement, 1),
+        add_special_tokens=False,
+    )
+    assert runtime._raw_output_matches(turn, fields) is False
 
 
 def test_tool_normalization_witness_survives_journal_restart_and_third_turn(

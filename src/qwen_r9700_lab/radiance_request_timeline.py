@@ -27,9 +27,27 @@ except ModuleNotFoundError as error:
         raise
     from qwen_r9700_lab import radiance_cache_telemetry as telemetry
 
+try:
+    from qwen_radiance_admission import wrap_admission
+except ModuleNotFoundError as error:
+    if error.name != "qwen_radiance_admission":
+        raise
+    from qwen_r9700_lab.radiance_admission import wrap_admission
 
 _request = contextvars.ContextVar("qwen_request_timeline", default=None)
 _READY_HEADER = b"x-qwen-verify-readiness"
+_REQUEST_PHASE_SCHEMA = "urn:qwen-r9700:request-phases:v2"
+_REQUEST_PHASE_LIMIT = 65_536
+_clock_identity = (None, None)
+
+
+def _clock_id():
+    """Identify a serving process's host monotonic clock across responses."""
+    global _clock_identity
+    pid = os.getpid()
+    if _clock_identity[0] != pid:
+        _clock_identity = (pid, uuid.uuid4().hex)
+    return _clock_identity[1]
 
 
 async def _models_readiness(scope):
@@ -231,9 +249,95 @@ def prefix_full_choices(choices):
     return _prefix("full_choices", choices)
 
 
+def _read_completed_prefill(request_id, prompt_tokens):
+    base = os.environ.get("QWEN_ROUND_EVENT_STATUS_PATH", telemetry.DEFAULT_STATUS)
+    try:
+        fd = os.open(f"{base}-phases.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            meta = os.fstat(stream.fileno())
+            if not stat.S_ISREG(meta.st_mode) or meta.st_size > _REQUEST_PHASE_LIMIT:
+                return None
+            data = stream.read(_REQUEST_PHASE_LIMIT + 1)
+        if len(data) > _REQUEST_PHASE_LIMIT:
+            return None
+        status = json.loads(data)
+    except (OSError, ValueError, RecursionError):
+        return None
+    if not isinstance(status, dict) or status.get("schema") != _REQUEST_PHASE_SCHEMA:
+        return None
+    updated_at = status.get("updated_at")
+    now = time.time()
+    if type(updated_at) not in (int, float) or not now - 30 <= updated_at <= now + 5:
+        return None
+
+    # The scheduler publishes the transition to generate before returning the
+    # first output. A one-step response can already be in the completed rows.
+    for key, phase in (("requests", "generate"), ("recent", "complete")):
+        rows = status.get(key)
+        if not isinstance(rows, list):
+            continue
+        for row in rows:
+            if (
+                not isinstance(row, dict)
+                or row.get("request_id") != request_id
+                or row.get("phase") != phase
+                or type(row.get("input_tokens")) is not int
+                or row["input_tokens"] != prompt_tokens
+            ):
+                continue
+            first_token_ms = row.get("first_token_ms")
+            timings = row.get("timings_ms")
+            if (
+                not isinstance(timings, dict)
+                or type(first_token_ms) not in (int, float)
+                or not 0 <= first_token_ms <= 2**53 - 1
+            ):
+                continue
+            prefill_ms = timings.get("prefill")
+            # Published phase totals are rounded to a microsecond.
+            if type(prefill_ms) in (int, float) and 0 <= prefill_ms <= first_token_ms + 0.001:
+                started = row.get("prefill_started_ms")
+                if type(started) not in (int, float) or not 0 <= started <= time.monotonic() * 1000:
+                    started = None
+                return prefill_ms, started
+    return None
+
+
+def _with_prefill_timing(
+    breakdown, prompt_tokens, cached_tokens, *, include_start=False
+):
+    state = _request.get()
+    if breakdown is None or state is None or cached_tokens >= prompt_tokens:
+        return breakdown
+    request_id = state["identities"].get("request_id")
+    if not request_id:
+        return breakdown
+    # Both receipt kinds and final usage can follow the same initial role
+    # frame. Read the atomic scheduler snapshot once for this request.
+    if "prefill_timing" not in state:
+        state["prefill_timing"] = (
+            request_id,
+            prompt_tokens,
+            _read_completed_prefill(request_id, prompt_tokens),
+        )
+    observed_id, observed_tokens, timing = state["prefill_timing"]
+    if (observed_id, observed_tokens) != (request_id, prompt_tokens) or timing is None:
+        return breakdown
+    duration, started = timing
+    timing = {"prefill_ms": duration}
+    if include_start and started is not None:
+        timing.update(prefill_started_ms=started, clock_id=_clock_id())
+    return {**breakdown, **timing}
+
+
 def tool_prefill_breakdown(prompt_tokens, cached_tokens):
     """Return per-tool counts for the admitted prompt and observed cache hit."""
-    return _continuation("tool_prefill_usage", prompt_tokens, cached_tokens)
+    return _with_prefill_timing(
+        _continuation("tool_prefill_usage", prompt_tokens, cached_tokens),
+        prompt_tokens,
+        cached_tokens,
+        include_start=True,
+    )
 
 
 def tool_prefill_usage(usage, cached_tokens):
@@ -244,11 +348,25 @@ def tool_prefill_usage(usage, cached_tokens):
             usage.qwen_tool_prefill = breakdown
 
 
+def query_prefill_breakdown(prompt_tokens, cached_tokens):
+    """Return uncached content token counts for verified trailing user messages."""
+    return _with_prefill_timing(
+        _continuation("query_prefill_usage", prompt_tokens, cached_tokens),
+        prompt_tokens,
+        cached_tokens,
+    )
+
+
+_GENERATED_TOOL_CALLS = 128
+_GENERATED_TEXT_COMPARISON_CHARS = 4096
+
+
 class GeneratedBlockUsage:
     """Verify semantic counts against the raw Qwen3 wrapper-token boundaries."""
 
-    def __init__(self, terminals):
+    def __init__(self, terminals, *, json_tools=False):
         self.terminals = terminals
+        self.json_tools = json_tools
         self.raw_kind = None
         self.raw_counts = {"reasoning": 0, "text": 0}
         self.semantic_counts = {"reasoning": 0, "text": 0}
@@ -260,6 +378,18 @@ class GeneratedBlockUsage:
         self.visible = set()
         self.ambiguous = set()
         self._reported = {}
+        self._tool_tokens = []
+        self._tool_starts = 0
+        self._confirmed_tool_ends = set()
+        self._visible_tools = set()
+        self._pending_tool_receipts = set()
+        self._reported_tools = {}
+        self._tools_ambiguous = False
+        self._tool_batch_started_ms = None
+        self._stopped = False
+        self._raw_json_text_closed = False
+        self._raw_json_text = ""
+        self._visible_json_text = ""
         self.published = []
 
     def observe_events(self, kind, events):
@@ -278,8 +408,43 @@ class GeneratedBlockUsage:
                 self.semantic_counts[kind] += event.token_count
             elif name == close:
                 self.semantic_closed.add(kind)
+                if kind == "text":
+                    self._observe_tool_start(event.tool_index, event.value)
             elif kind == "reasoning" and name == "TEXT_CHUNK":
                 self.reasoning_handoff_tokens += event.token_count
+            elif kind == "text" and name == "TOOL_CALL_END" and event.value == "</function>":
+                self._observe_tool_end(event.tool_index)
+            elif kind == "text" and name == "ARG_VALUE_CHUNK" and "</tool_call>" in event.value:
+                # A literal closer inside an argument is not a raw boundary.
+                self._tools_ambiguous = True
+
+    def _observe_tool_start(self, index, marker):
+        # The lexer can recover XML without the outer wrapper. Such calls do
+        # not have a raw token boundary that can be matched to the API index.
+        if (
+            marker != "<tool_call>"
+            or index != self._tool_starts
+            or self._tool_starts >= _GENERATED_TOOL_CALLS
+        ):
+            self._tools_ambiguous = True
+            return
+        self._tool_starts += 1
+
+    def _observe_tool_end(self, index):
+        if 0 <= index < self._tool_starts:
+            self._confirmed_tool_ends.add(index)
+        else:
+            self._tools_ambiguous = True
+
+    def observe_json_tool_start(self, index):
+        self.semantic_closed.add("text")
+        self._observe_tool_start(index, "<tool_call>")
+
+    def observe_json_tool_end(self, index):
+        self._observe_tool_end(index)
+
+    def invalidate_json_tool_boundaries(self):
+        self._tools_ambiguous = True
 
     def _observe_ids(self, token_ids, delta_text):
         if not delta_text and self.raw_kind != "tool" and not any(
@@ -292,7 +457,10 @@ class GeneratedBlockUsage:
             terminal = self.terminals.get(token_id)
             kind = self.raw_kind
             if terminal is None:
-                if kind != "tool":
+                if kind == "tool":
+                    if not self._tools_ambiguous:
+                        self._tool_tokens[-1] += 1
+                else:
                     self.raw_counts[kind] += 1
             elif terminal == "THINK_END" and kind == "reasoning":
                 self.raw_closed.add(kind)
@@ -300,13 +468,55 @@ class GeneratedBlockUsage:
             elif terminal == "TOOL_START" and kind != "tool":
                 self.raw_closed.add(kind)
                 self.raw_kind = "tool"
+                if len(self._tool_tokens) == _GENERATED_TOOL_CALLS:
+                    self._tools_ambiguous = True
+                elif not self._tools_ambiguous:
+                    if not self._tool_tokens:
+                        self._tool_batch_started_ms = time.monotonic() * 1000
+                    self._tool_tokens.append(0)
             elif terminal == "TOOL_END" and kind == "tool":
                 self.raw_kind = "text"
-            elif (
-                terminal == "THINK_START" and kind == "text"
-                or terminal == "TOOL_END" and kind != "tool"
-            ):
+                if not self._tools_ambiguous:
+                    index = len(self._tool_tokens) - 1
+                    # The parser confirms the closing boundary of a complete
+                    # call. A raw marker inside an argument does not close it.
+                    if index in self._confirmed_tool_ends:
+                        self._pending_tool_receipts.add(index)
+                    else:
+                        self._tools_ambiguous = True
+            elif kind == "tool" and terminal != "__DROP__":
+                self._tools_ambiguous = True
+            elif terminal == "TOOL_END":
+                self._tools_ambiguous = True
                 self.ambiguous.add(kind)
+            elif terminal == "THINK_START" and kind == "text":
+                self.ambiguous.add(kind)
+
+    def _publish_tool_counts(self, delta):
+        # The parser can defer a raw opener until the function prefix arrives.
+        # A semantic start cannot precede its corresponding sampled opener.
+        self._tools_ambiguous |= self._tool_starts > len(self._tool_tokens)
+        if self._tools_ambiguous:
+            if not any(tokens is not None for tokens in self._reported_tools.values()):
+                return False
+            self._reported_tools = dict.fromkeys(self._reported_tools)
+            return True
+        for call in getattr(delta, "tool_calls", None) or ():
+            if (
+                0 <= call.index < self._tool_starts and call.id
+                and call.function and call.function.name
+            ):
+                self._visible_tools.add(call.index)
+        if not self._pending_tool_receipts:
+            return False
+        changed = False
+        for index in self._pending_tool_receipts & self._visible_tools:
+            tokens = self._tool_tokens[index]
+            if tokens:
+                self._reported_tools[index] = tokens
+                changed = True
+            self._pending_tool_receipts.remove(index)
+        return changed
 
     def _matches_terminal_text(self, previous_kind, delta, token_ids, delta_text):
         if (
@@ -333,7 +543,55 @@ class GeneratedBlockUsage:
             )
         return False
 
+    def _observe_json_text(self, token_ids, delta_text, visible):
+        # The JSON tool parser does not use the Qwen3 XML engine's semantic
+        # events. Compare the raw text before the first tool to exactly what
+        # the API emitted, accounting for small delays across streaming frames.
+        if "text" in self.ambiguous:
+            return
+        raw = ""
+        if not self._raw_json_text_closed:
+            kind = self.raw_kind
+            for token_id in token_ids:
+                terminal = self.terminals.get(token_id)
+                if terminal == "THINK_END" and kind == "reasoning":
+                    _, marker, delta_text = delta_text.partition("</think>")
+                    if not marker:
+                        self.ambiguous.add("text")
+                        return
+                    kind = "text"
+                elif terminal == "TOOL_START":
+                    self._raw_json_text_closed = True
+                    if kind == "text":
+                        raw, marker, _ = delta_text.partition("<tool_call>")
+                        if not marker:
+                            self.ambiguous.add("text")
+                            return
+                    break
+            else:
+                if kind == "text":
+                    raw = delta_text
+        raw = self._raw_json_text + raw
+        visible = self._visible_json_text + visible
+        if raw.startswith(visible):
+            raw, visible = raw[len(visible) :], ""
+        elif visible.startswith(raw):
+            raw, visible = "", visible[len(raw) :]
+        else:
+            self.ambiguous.add("text")
+            return
+        if max(len(raw), len(visible)) > _GENERATED_TEXT_COMPARISON_CHARS:
+            self.ambiguous.add("text")
+            return
+        self._raw_json_text, self._visible_json_text = raw, visible
+
     def publish(self, delta, token_ids, delta_text, *, finished, stopped=False):
+        if self.json_tools:
+            # With thinking disabled there is no reasoning-engine event to
+            # initialize the phase. The JSON adapter starts in content mode.
+            if self.raw_kind is None:
+                self.raw_kind = "text"
+            self._observe_json_text(token_ids, delta_text, delta.content or "")
         if self.raw_kind is None:
             return None
         previous_kind = self.raw_kind
@@ -343,6 +601,7 @@ class GeneratedBlockUsage:
         text_missing = self.raw_counts["text"] - self.semantic_counts["text"]
         self._text_prefix_matches = 0 <= text_missing <= self.undecoded_counts["text"]
         if finished:
+            self._stopped = stopped
             self.raw_closed.update(self.raw_counts)
             self.semantic_closed.update(self.semantic_counts)
         if delta.reasoning:
@@ -350,14 +609,16 @@ class GeneratedBlockUsage:
         if delta.content:
             self.visible.add("text")
 
-        changed = False
+        changed = self._publish_tool_counts(delta)
         for kind in self.raw_counts:
             if kind not in self.visible or kind not in self.semantic_closed:
                 continue
             count = self.raw_counts[kind]
             missing = count - self.semantic_counts[kind]
             matches = 0 <= missing <= self.undecoded_counts[kind]
-            if kind == "text" and finished and plain_answer and not matches:
+            if kind == "text" and self.json_tools:
+                matches = not self._raw_json_text and not self._visible_json_text
+            elif kind == "text" and finished and plain_answer and not matches:
                 # A terminal frame can pass the post-reasoning text through
                 # the first parser's flush without IDs in the tool adapter.
                 matches = missing == count == self.reasoning_handoff_tokens
@@ -379,8 +640,26 @@ class GeneratedBlockUsage:
             {"kind": kind, "tokens": self._reported[kind]}
             for kind in self.raw_counts
             if kind in self._reported
+        ] + [
+            {"kind": "tool", "index": index, "tokens": tokens}
+            for index, tokens in sorted(self._reported_tools.items())
         ]
         return self.published
+
+    def tool_batch_start(self):
+        """Report the first sampled opener once every call has been verified."""
+        count = len(self._reported_tools)
+        if (
+            self._stopped and not self._tools_ambiguous
+            and self._tool_batch_started_ms is not None
+            and count > 1 and count == len(self._tool_tokens) == self._tool_starts
+        ):
+            return {
+                "clock_id": _clock_id(),
+                "started_ms": self._tool_batch_started_ms,
+                "call_count": count,
+            }
+        return None
 
 
 def generated_block_usage(parser, request):
@@ -391,27 +670,34 @@ def generated_block_usage(parser, request):
     tool_adapter = getattr(parser, "tool_parser", None)
     reasoning = getattr(getattr(reasoning_adapter, "_parser_engine", None), "_engine", None)
     tool = getattr(getattr(tool_adapter, "_parser_engine", None), "_engine", None)
-    if reasoning is None or tool is None or reasoning is tool:
+    json_tools = getattr(tool_adapter, "_qwen_monitors_json_tool_calls", False) is True
+    if reasoning is None or reasoning.config.name != "qwen3":
         return None
-    if reasoning.config.name != "qwen3" or tool.config.name != "qwen3":
+    if not json_tools and (tool is None or reasoning is tool or tool.config.name != "qwen3"):
         return None
     terminals = reasoning._resolved_token_ids
     required = {"THINK_START", "THINK_END", "TOOL_START", "TOOL_END"}
     actual = set(terminals.values())
-    if not required <= actual <= (required | {"__DROP__"}) or tool._resolved_token_ids != terminals:
+    if not required <= actual <= (required | {"__DROP__"}):
+        return None
+    if not json_tools and tool._resolved_token_ids != terminals:
         return None
 
-    tracker = GeneratedBlockUsage(terminals)
+    tracker = GeneratedBlockUsage(terminals, json_tools=json_tools)
     reasoning._qwen_generated_blocks = tracker
     reasoning._qwen_generated_block_kind = "reasoning"
-    tool._qwen_generated_blocks = tracker
-    tool._qwen_generated_block_kind = "text"
+    if json_tools:
+        tool_adapter._qwen_generated_blocks = tracker
+    else:
+        tool._qwen_generated_blocks = tracker
+        tool._qwen_generated_block_kind = "text"
     return tracker
 
 
 _TOOL_PREVIEW_CHARACTERS = 512
 _TOOL_PREVIEW_CALLS = 16
 _TOOL_PREVIEW_KEY_CHARACTERS = 128
+_EDIT_PREVIEW_TOOLS = {"edit", "edit_file"}
 
 
 class _ToolPreviewSlot:
@@ -421,10 +707,11 @@ class _ToolPreviewSlot:
         self.field = None
         self.prefix = ""
         self.value = ""
+        self.streamed = False
 
 
 class ToolArgumentPreviews:
-    """Bounded provisional previews of values the canonical XML parser buffers."""
+    """Display updates for composite values the canonical XML parser buffers."""
 
     def __init__(self, fields_by_tool):
         self.fields_by_tool = fields_by_tool
@@ -446,7 +733,8 @@ class ToolArgumentPreviews:
         # The XML lexer emits complete marker events. A parameter name can
         # still straddle arbitrarily many subsequent text events.
         if fragment == "<parameter=":
-            self._clear(index, name)
+            if slot is None or not slot.streamed:
+                self._clear(index, name)
             self._slots[index] = _ToolPreviewSlot(name)
             return
         if slot is None or slot.name != name:
@@ -482,17 +770,31 @@ class ToolArgumentPreviews:
             slot.parameter = None
         if slot.field is None:
             return
-        remaining = _TOOL_PREVIEW_CHARACTERS - len(slot.prefix) - len(slot.value)
-        if remaining <= 0 or start >= len(fragment):
-            return
-        if not slot.value:
+        openers = fields[slot.field]
+        stream = name in _EDIT_PREVIEW_TOOLS and slot.field == "edits" and "[" in openers
+        if not slot.value and not slot.streamed:
             while start < len(fragment) and fragment[start] in " \t\r\n":
                 start += 1
             if start == len(fragment):
                 return
-            if fragment[start] not in fields[slot.field]:
+            if fragment[start] not in ("[" if stream else openers):
                 slot.field = None
                 return
+        if start == len(fragment):
+            return
+        if stream:
+            pending = self._pending.get(index)
+            if not slot.streamed or pending is None:
+                pending = self._pending[index] = {
+                    "index": index, "name": name, "field": slot.field,
+                    "delta": [], "reset": not slot.streamed,
+                }
+            pending["delta"].append(fragment[start:])
+            slot.streamed = True
+            return
+        remaining = _TOOL_PREVIEW_CHARACTERS - len(slot.prefix) - len(slot.value)
+        if remaining <= 0:
+            return
         slot.value += fragment[start : start + remaining]
         self._pending[index] = {
             "index": index, "name": name, "text": slot.prefix + slot.value
@@ -509,7 +811,9 @@ class ToolArgumentPreviews:
         rows = list(self._pending.values())
         self._pending.clear()
         for row in rows:
-            if row["text"]:
+            if "delta" in row:
+                row["delta"] = "".join(row["delta"])
+            if row.get("delta") or row.get("text"):
                 self._published.add(row["index"])
             else:
                 self._published.discard(row["index"])
@@ -548,6 +852,10 @@ def tool_argument_preview_usage(parser, request):
 def prefix_render_params(conversation, kwargs):
     _continuation("render_params", conversation, kwargs)
     return _prefix("render_params", conversation, kwargs)
+
+
+def prepare_canonical_query_attribution(prompt):
+    return _continuation("prepare_canonical_query_attribution", prompt)
 
 
 def prefix_tokenize(
@@ -693,6 +1001,7 @@ class RequestTimelineMiddleware:
 
     def __init__(self, app):
         self.app = app
+        self.admission = wrap_admission(self.observe)
         # ASGI builds middleware before its lifespan/readiness handshake. Start
         # the observer here so the first HTTP arrival belongs to an established
         # recorder lifecycle, rather than creating that lifecycle mid-request.
@@ -702,6 +1011,9 @@ class RequestTimelineMiddleware:
             _failed_diagnostic()
 
     async def __call__(self, scope, receive, send):
+        return await self.admission(scope, receive, send)
+
+    async def observe(self, scope, receive, send):
         entered = time.monotonic_ns()
         if (
             scope.get("type") == "http"

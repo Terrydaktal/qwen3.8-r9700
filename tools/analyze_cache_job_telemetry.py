@@ -6,8 +6,11 @@ from __future__ import annotations
 import argparse
 import json
 import re
-from collections import defaultdict
+from bisect import bisect_left, bisect_right
+from collections import Counter, defaultdict
+from itertools import pairwise
 from pathlib import Path
+from statistics import median
 
 SCHEMA = "urn:coherence:cache-job-timings:v1"
 ROUND_SCHEMA = "urn:qwen-r9700:decode-rounds:v1"
@@ -87,7 +90,7 @@ PREFIX_CAUSES = {
 }
 
 
-def read_records(paths, schema):
+def read_records(paths, schema, *, keep=None):
     records, invalid = [], 0
     for path in paths:
         with Path(path).open() as stream:
@@ -98,7 +101,8 @@ def read_records(paths, schema):
                     invalid += 1
                     continue
                 if isinstance(row, dict) and row.get("schema") == schema:
-                    records.append(row)
+                    if keep is None or keep(row):
+                        records.append(row)
                 else:
                     invalid += 1
     return records, invalid
@@ -1190,6 +1194,627 @@ def analyze(rounds, events, health=None, *, threshold_ms=65):
     }
 
 
+GPU_SCHEMA = "urn:coherence:gpu-hardware-sample:v1"
+PCI_BDF = re.compile(r"[0-9a-f]{4}:[0-9a-f]{2}:[0-1][0-9a-f]\.[0-7]\Z")
+GPU_SKEW_NS = 750_000_000
+WALL_TOLERANCE_MS = 50
+DECODE_STAGES = {
+    "main_thread_round",
+    "gpu_round",
+    "round_execution_path",
+    "gpu_submit",
+    "gpu_complete",
+    "gpu_wait",
+    "decode_sync_wait",
+}
+
+
+def _counts(value, limit):
+    if (
+        isinstance(value, list)
+        and len(value) <= limit
+        and all(type(n) is int and 0 <= n <= MAX_SAFE_NUMBER for n in value)
+    ):
+        return value
+    return None
+
+
+def _event_summary(row):
+    result = _number_fields(
+        row,
+        "sequence duration_ms gpu_elapsed_ms gpu_inter_round_gap_ms thread_cpu_ms "
+        "off_cpu_ms thread_user_ms thread_system_ms minor_faults major_faults "
+        "voluntary_switches involuntary_switches origin_thread_id thread_id "
+        "job_id lifetime_ms bytes block_count scheduler_mamba_column",
+    )
+    result.update(stage=row["stage"], start_ns=row["start_ns"], end_ns=row["end_ns"])
+    for key in ("success", "stream_match", "indices_truncated"):
+        if type(row.get(key)) is bool:
+            result[key] = row[key]
+    for key, values in (
+        ("direction", {"load", "store"}),
+        ("reason", {"after_cache_prepare", "long_response_recovery"}),
+        ("graph_mode", {"full", "piecewise", "eager", "unavailable"}),
+        ("scheduler_mamba_status", {"complete", "unavailable", "not_applicable"}),
+        ("worker_mamba_status", {"device_only", "not_applicable", "unavailable"}),
+    ):
+        if isinstance(row.get(key), str) and row[key] in values:
+            result[key] = row[key]
+    for key in ("logical_ranges", "scheduler_mamba_blocks"):
+        value = row.get(key)
+        if (
+            isinstance(value, list)
+            and len(value) <= 32
+            and all(_counts(pair, 2) is not None and len(pair) == 2 for pair in value)
+        ):
+            result[key] = value
+    return result
+
+
+def _hardware_summary(row):
+    result = _number_fields(
+        row,
+        "observed_at_ms sample_duration_ms gfx_clock_mhz soc_clock_mhz fabric_clock_mhz "
+        "memory_clock_mhz gfx_busy_percent memory_busy_percent socket_power_w power_cap_w "
+        "junction_c edge_c memory_c pcie_link_gt_s pcie_link_width throttle_status",
+    )
+    mask = row.get("indep_throttle_status")
+    if type(mask) is int and 0 <= mask < 2**64:
+        result["indep_throttle_status"] = mask
+    result.update(
+        clock_id=row["clock_id"],
+        pci_bdf=row["pci_bdf"],
+        monotonic_ns=row["monotonic_ns"],
+    )
+    if type(row.get("kfd_scan_complete")) is bool:
+        result["kfd_scan_complete"] = row["kfd_scan_complete"]
+    if row.get("runtime_pm_state") in (
+        "active",
+        "suspending",
+        "suspended",
+        "resuming",
+        "unsupported",
+    ):
+        result["runtime_pm_state"] = row["runtime_pm_state"]
+    rev = row.get("metrics_revision")
+    if isinstance(rev, str) and re.fullmatch(r"\d{1,3}\.\d{1,3}", rev):
+        result["metrics_revision"] = rev
+    result["kfd_clients"] = None
+    if isinstance(row.get("kfd_clients"), list):
+        result["kfd_clients"] = []
+        for pid in _bounded_objects(row["kfd_clients"], 64):
+            item = _number_fields(
+                pid, "pid queues vram_bytes evicted_ms faults page_in page_out"
+            )
+            if type(pid.get("drm_scan_complete")) is bool:
+                item["drm_scan_complete"] = pid["drm_scan_complete"]
+            item["drm"] = []
+            for client in _bounded_objects(pid.get("drm"), 256):
+                data = _number_fields(client, "client_id delta_window_ns")
+                for key in ("engine_ns", "engine_delta_ns"):
+                    counters = client.get(key)
+                    data[key] = (
+                        {
+                            name: n
+                            for name, n in counters.items()
+                            if re.fullmatch(
+                                r"(?:gfx|compute|dma|sdma|dec|enc|jpeg|vpe|vcn|uvd|vce)[_-]?[0-9]{0,2}",
+                                name,
+                            )
+                            and type(n) is int
+                            and 0 <= n < 2**64
+                        }
+                        if isinstance(counters, dict)
+                        else None
+                    )
+                item["drm"].append(data)
+            result["kfd_clients"].append(item)
+    return result
+
+
+def _round_summary(row):
+    result = _number_fields(
+        row,
+        "round round_ms observed_at_ms computed_tokens input_tokens "
+        "draft_tokens accepted_tokens acceptance_rate",
+    )
+    result["monotonic_ns"] = (
+        row["monotonic_ns"] if type(row.get("monotonic_ns")) is int else None
+    )
+    shape = row.get("scheduled_shape")
+    if isinstance(shape, dict):
+        out = _number_fields(shape, "scheduled_tokens request_count")
+        if shape.get("mode") in ("prefill_or_other", "decode", "unknown"):
+            out["mode"] = shape["mode"]
+        for key in ("draft_widths", "tokens_per_request"):
+            values = _counts(shape.get(key), 1024)
+            if values is not None:
+                out[key] = values
+        result["scheduled_shape"] = out
+    return result
+
+
+def _match_hardware(row, boot_ids, devices, gpu_device):
+    """Compare both clocks at scheduler completion, independent of async writer delays."""
+    if gpu_device is None:
+        return None, {"status": "not_requested"}
+    end_ns, wall = row.get("monotonic_ns"), row.get("observed_at_ms")
+    if len(boot_ids) != 1 or type(end_ns) is not int or type(wall) is not int:
+        return None, {"status": "clock_or_timestamp_unavailable"}
+    samples = devices.get(next(iter(boot_ids)), [])
+    if not samples:
+        return None, {"status": "no_sample_for_clock_and_device"}
+    first = bisect_left(samples, end_ns - GPU_SKEW_NS, key=lambda point: point[0])
+    nearest, distance = [], None
+    status = "no_sample_in_window"
+    for index in range(first, len(samples)):
+        when, sample = samples[index]
+        if when > end_ns + GPU_SKEW_NS:
+            break
+        skew_ms = (when - end_ns) / 1e6
+        error_ms = sample["observed_at_ms"] - wall - skew_ms
+        if abs(error_ms) > WALL_TOLERANCE_MS:
+            status = "wall_clock_mismatch"
+            continue
+        delta = abs(when - end_ns)
+        entry = sample, skew_ms, error_ms
+        if distance is None or delta < distance:
+            nearest, distance = [entry], delta
+        elif delta == distance and entry not in nearest:
+            nearest.append(entry)
+    if len(nearest) == 1:
+        sample, skew_ms, error_ms = nearest[0]
+        return sample, {
+            "status": "matched",
+            "skew_ms": skew_ms,
+            "wall_disagreement_ms": error_ms,
+        }
+    return None, {"status": "ambiguous_nearest_sample" if nearest else status}
+
+
+TRANSITION_WINDOW = 12
+
+
+def _transition_side(rows, index, step):
+    """Require contiguous, measured B7 single-request rounds on each side independently."""
+    selected = []
+    gap = None
+    for offset in range(TRANSITION_WINDOW):
+        position = index + step * offset
+        if not 0 <= position < len(rows):
+            gap = "capture_boundary"
+            break
+        r = rows[position]
+        if offset and r["round"] != selected[-1]["round"] + step:
+            gap = "missing_round"
+            break
+        shape = r.get("scheduled_shape", {})
+        if not (
+            shape.get("mode") == "decode"
+            and shape.get("request_count") == 1
+            and shape.get("scheduled_tokens") == 8
+            and shape.get("draft_widths") == [7]
+        ):
+            gap = "different_or_unknown_shape"
+            break
+        main = r.get("main_thread_round")
+        gpu = r.get("gpu_round") or {}
+        if (
+            main is None
+            or r.get("round_ms") is None
+            or gpu.get("gpu_elapsed_ms") is None
+            or gpu.get("success") is False
+            or gpu.get("stream_match") is False
+        ):
+            gap = "incomplete_timing"
+            break
+        if selected:
+            earlier, later = (r, selected[-1]) if step == -1 else (selected[-1], r)
+            if (
+                earlier["main_thread_round"]["end_ns"]
+                != later["main_thread_round"]["start_ns"]
+            ):
+                gap = "noncontiguous_execution"
+                break
+        selected.append(r)
+    return {
+        "rounds_observed": len(selected),
+        "round_range": sorted([selected[0]["round"], selected[-1]["round"]])
+        if selected
+        else None,
+        "gap": gap,
+        "median_round_ms": median(r["round_ms"] for r in selected)
+        if gap is None
+        else None,
+        "median_gpu_ms": median(r["gpu_round"]["gpu_elapsed_ms"] for r in selected)
+        if gap is None
+        else None,
+    }
+
+
+def _transition_windows(output):
+    lifecycles = defaultdict(list)
+    for row in output:
+        lifecycles[(row["trace_id"], row["pid"])].append(row)
+    transitions = []
+    for rows in lifecycles.values():
+        ends = [r.get("monotonic_ns") for r in rows]
+        ordered = all(type(t) is int for t in ends) and all(
+            a < b for a, b in pairwise(ends)
+        )
+        for owner in rows:
+            transfers = owner.get("transfers", ())
+            submits = [
+                e
+                for e in transfers
+                if e["stage"] == "gpu_submit" and e.get("direction") == "store"
+            ]
+            completed = {
+                e.get("job_id"): e
+                for e in transfers
+                if e["stage"] == "gpu_complete" and e.get("direction") == "store"
+            }
+            events = submits + list(owner.get("sync_waits", ()))
+            for job_id, e in completed.items():
+                if not any(s.get("job_id") == job_id for s in submits):
+                    events.append(e)
+            for e in events:
+                summary = {
+                    "trace_id": owner["trace_id"],
+                    "pid": owner["pid"],
+                    "owner_round": owner["round"],
+                    "event": e,
+                    "before": None,
+                    "after": None,
+                    "excluded_overlapping_rounds": [],
+                    "gap": None,
+                }
+                transitions.append(summary)
+                if e["stage"] == "gpu_complete":
+                    summary["gap"] = "missing_store_submit"
+                    continue
+                if e["stage"] == "gpu_submit":
+                    summary["transfer_completion"] = completed.get(e.get("job_id"))
+                if not ordered:
+                    summary["gap"] = "missing_or_ambiguous_round_timestamps"
+                    continue
+                first = bisect_right(ends, e["start_ns"])
+                after = bisect_right(ends, e["end_ns"])
+                if after < len(rows):
+                    main = rows[after].get("main_thread_round")
+                    if main is None:
+                        summary["gap"] = "missing_transition_interval"
+                        continue
+                    if main["start_ns"] < e["end_ns"]:
+                        after += 1
+                region = rows[max(0, first - 1) : min(len(rows), after + 1)]
+                if any(b["round"] != a["round"] + 1 for a, b in pairwise(region)):
+                    summary["gap"] = "missing_round_at_transition"
+                    continue
+                summary["excluded_overlapping_rounds"] = [
+                    r["round"] for r in rows[first:after]
+                ]
+                summary["before"] = _transition_side(rows, first - 1, -1)
+                summary["after"] = _transition_side(rows, after, 1)
+    return transitions
+
+
+def _decode_timing_summary(rows):
+    groups = defaultdict(list)
+    for row in rows:
+        shape = row.get("scheduled_shape", {})
+        if shape.get("mode") == "decode":
+            key = (
+                row["trace_id"],
+                row["pid"],
+                shape.get("request_count"),
+                tuple(shape.get("tokens_per_request", ())),
+                tuple(shape.get("draft_widths", ())),
+            )
+            groups[key].append(row)
+    result = []
+    for (trace, pid, count, tokens, widths), group in groups.items():
+        measured = [row for row in group if row.get("round_ms") is not None]
+        gpu = [
+            row["gpu_round"]
+            for row in measured
+            if row.get("gpu_round")
+            and row["gpu_round"].get("success") is True
+            and row["gpu_round"].get("stream_match") is True
+            and row["gpu_round"].get("gpu_elapsed_ms") is not None
+        ]
+        cpu = [event["thread_cpu_ms"] for event in gpu if "thread_cpu_ms" in event]
+        longest = max(measured, key=lambda row: row["round_ms"], default={})
+        result.append(
+            {
+                "trace_id": trace,
+                "pid": pid,
+                "request_count": count,
+                "tokens_per_request": tokens,
+                "draft_widths": widths,
+                "rounds": len(group),
+                "wall_samples": len(measured),
+                "median_wall_ms": median(row["round_ms"] for row in measured)
+                if measured
+                else None,
+                "gpu_samples": len(gpu),
+                "median_gpu_ms": median(event["gpu_elapsed_ms"] for event in gpu)
+                if gpu
+                else None,
+                "submit_cpu_samples": len(cpu),
+                "median_submit_cpu_ms": median(cpu) if cpu else None,
+                "longest_round": longest.get("round"),
+                "longest_wall_ms": longest.get("round_ms"),
+            }
+        )
+    return result
+
+
+def _eviction_windows(rows, samples):
+    # A PID alone can be recycled. Require a common DRM client on both reads.
+    def counters(sample):
+        return {
+            client["pid"]: (
+                client["evicted_ms"],
+                {d["client_id"] for d in client["drm"] if "client_id" in d},
+            )
+            for client in (sample["kfd_clients"] or [])
+            if "pid" in client and "evicted_ms" in client
+        }
+
+    matched = defaultdict(list)
+    for row in rows:
+        index = row["hardware"].get("sample_index")
+        if index is not None and row.get("main_thread_round"):
+            matched[samples[index]["clock_id"]].append(row)
+    windows = []
+    ordered = sorted(samples, key=lambda s: (s["clock_id"], s["monotonic_ns"]))
+    for before, after in pairwise(ordered):
+        start, end = before["monotonic_ns"], after["monotonic_ns"]
+        if (
+            before["clock_id"] != after["clock_id"]
+            or not 0 < end - start <= 2 * GPU_SKEW_NS
+            or abs(
+                after["observed_at_ms"] - before["observed_at_ms"] - (end - start) / 1e6
+            )
+            > WALL_TOLERANCE_MS
+        ):
+            continue
+        old = counters(before)
+        for pid, (current, clients) in counters(after).items():
+            if (
+                pid not in old
+                or current <= old[pid][0]
+                or not clients.intersection(old[pid][1])
+            ):
+                continue
+            overlap = [
+                r
+                for r in matched[after["clock_id"]]
+                if r["main_thread_round"]["start_ns"] < end
+                and r["main_thread_round"]["end_ns"] > start
+            ]
+            if overlap:
+
+                def elapsed_ns(row):
+                    span = row["main_thread_round"]
+                    return span["end_ns"] - span["start_ns"]
+
+                longest = max(overlap, key=elapsed_ns)
+                windows.append(
+                    {
+                        "host_pid": pid,
+                        "delta_evicted_ms": current - old[pid][0],
+                        "sample_start_ns": start,
+                        "sample_end_ns": end,
+                        "overlapping_rounds": len(overlap),
+                        "longest_round": longest["round"],
+                        "longest_round_trace_id": longest["trace_id"],
+                        "longest_round_wall_ms": elapsed_ns(longest) / 1e6,
+                    }
+                )
+    return windows
+
+
+def analyze_decode(rounds, events, request_id, gpu=(), *, gpu_device=None):
+    grouped = defaultdict(list)
+    for row in rounds:
+        if (
+            row.get("request_id") == request_id
+            and type(row.get("round")) is int
+            and 0 < row["round"] <= MAX_SAFE_NUMBER
+        ):
+            trace = row.get("cache_trace_id")
+            trace = (
+                trace if isinstance(trace, str) and CYCLE_ID.fullmatch(trace) else None
+            )
+            pid = (
+                row.get("pid")
+                if type(row.get("pid")) is int and 0 < row["pid"] < 2**32
+                else None
+            )
+            group = grouped[(trace, pid, row["round"])]
+            if row not in group:
+                group.append(row)
+    lifecycles = {(trace, pid) for trace, pid, _ in grouped}
+    indexed, clocks, syncs = defaultdict(list), defaultdict(set), defaultdict(list)
+    seen = set()
+    invalid_events = 0
+    for event in events:
+        life = (event.get("trace_id"), event.get("pid"))
+        if (
+            not isinstance(life[0], str)
+            or type(life[1]) is not int
+            or life not in lifecycles
+        ):
+            continue
+        if not _valid_event(event):
+            invalid_events += 1
+            continue
+        if _digest_field(event.get("clock_id")):
+            clocks[life].add(event["clock_id"])
+        stage = event["stage"]
+        if stage not in DECODE_STAGES:
+            continue
+        owner = event.get("request_id")
+        # Older transition fences capture the scheduler's exact active owner at
+        # emission, even though the span has no explicit owner at its root.
+        if (
+            stage == "decode_sync_wait"
+            and owner is None
+            and isinstance(event.get("active"), dict)
+        ):
+            active = event["active"]
+            if (
+                _digest_field(active.get("request_id")) is not None
+                and type(active.get("round")) is int
+            ):
+                event = {
+                    **event,
+                    "request_id": active["request_id"],
+                    "round": active["round"],
+                    "_active_sync": True,
+                }
+                owner = event["request_id"]
+        if owner == request_id and type(event.get("round")) is int:
+            dest = indexed[(*life, event["round"])]
+        elif (
+            stage == "decode_sync_wait" and owner is None and event.get("round") is None
+        ):
+            dest = syncs[life]
+        else:
+            continue
+        # Rotations supplied twice must not fabricate duplicate timings. A same-sequence
+        # conflict survives as ambiguous evidence rather than silently picking a writer.
+        identity = (life, event["sequence"], json.dumps(event, sort_keys=True))
+        if identity not in seen:
+            seen.add(identity)
+            dest.append(event)
+
+    devices = defaultdict(list)
+    for row in gpu:
+        if (
+            row.get("pci_bdf") == gpu_device
+            and _digest_field(row.get("clock_id"))
+            and type(row.get("monotonic_ns")) is int
+            and type(row.get("observed_at_ms")) is int
+            and 0 <= row["observed_at_ms"] <= MAX_SAFE_NUMBER
+        ):
+            devices[row["clock_id"]].append(
+                (row["monotonic_ns"], _hardware_summary(row))
+            )
+    for samples in devices.values():
+        samples.sort(key=lambda point: point[0])
+
+    output, matched_samples, sample_indices = [], [], {}
+    hardware_counts, stage_counts = Counter(), Counter()
+    for (trace, pid, ordinal), candidates in sorted(
+        grouped.items(),
+        key=lambda item: (item[0][0] or "", item[0][1] or 0, item[0][2]),
+    ):
+        life = (trace, pid)
+        out = {"trace_id": trace, "pid": pid, "round": ordinal, "gaps": []}
+        output.append(out)
+        if len(candidates) > 1:
+            out["gaps"].append("conflicting_round_records")
+            out["hardware"] = {"status": "conflicting_round_records"}
+            hardware_counts["conflicting_round_records"] += 1
+            continue
+        row = candidates[0]
+        out.update(_round_summary(row))
+        if None in life:
+            out["gaps"].append("missing_round_lifecycle")
+        stages = defaultdict(list)
+        if len(clocks[life]) > 1:
+            out["gaps"].append("conflicting_lifecycle_clocks")
+        else:
+            for event in indexed[(*life, ordinal)]:
+                stages[event["stage"]].append(event)
+        for stage in ("main_thread_round", "gpu_round", "round_execution_path"):
+            matching = stages[stage]
+            out[stage] = None
+            if len(matching) == 1:
+                out[stage] = _event_summary(matching[0])
+                stage_counts[stage] += 1
+            elif not matching and stage == "round_execution_path":
+                out["gaps"].append("no_path_sample_on_this_round")
+            else:
+                out["gaps"].append(
+                    ("missing_" if not matching else "ambiguous_") + stage
+                )
+        out["transfers"] = [
+            _event_summary(e)
+            for name in ("gpu_submit", "gpu_complete", "gpu_wait")
+            for e in stages[name]
+        ]
+        out["sync_waits"] = [
+            {
+                **_event_summary(e),
+                "join": "active_round_context"
+                if e.get("_active_sync")
+                else "round_identity",
+            }
+            for e in stages["decode_sync_wait"]
+        ]
+        main = out["main_thread_round"]
+        if main:
+            for e in syncs[life]:
+                if (
+                    main.get("thread_id") is not None
+                    and main["thread_id"] == e.get("thread_id")
+                    and main["start_ns"]
+                    <= e["start_ns"]
+                    <= e["end_ns"]
+                    <= main["end_ns"]
+                ):
+                    out["sync_waits"].append(
+                        {**_event_summary(e), "join": "within_main_thread_interval"}
+                    )
+        sample, hardware = _match_hardware(row, clocks[life], devices, gpu_device)
+        if sample:
+            identity = (sample["clock_id"], sample["monotonic_ns"])
+            if identity not in sample_indices:
+                sample_indices[identity] = len(matched_samples)
+                matched_samples.append(sample)
+            hardware["sample_index"] = sample_indices[identity]
+        out["hardware"] = hardware
+        hardware_counts[hardware["status"]] += 1
+    ordinals = defaultdict(list)
+    for trace, pid, ordinal in grouped:
+        ordinals[trace, pid].append(ordinal)
+    missing = sum(
+        max(values) - min(values) + 1 - len(values) for values in ordinals.values()
+    )
+    return {
+        "schema": "urn:coherence:decode-request-timeline:v1",
+        "request_id": request_id,
+        "rounds": output,
+        "gpu_samples": matched_samples,
+        "decode_timing_summary": _decode_timing_summary(output),
+        "kfd_eviction_windows": _eviction_windows(output, matched_samples),
+        "transitions": _transition_windows(output),
+        "coverage": {
+            "round_records": len(output),
+            "transition_window_rounds": TRANSITION_WINDOW,
+            "distinct_lifecycles": len(lifecycles),
+            "missing_intermediate_ordinals": missing,
+            "request_evidence": "retained_rounds" if output else "no_matching_rounds",
+            "stage_matches": dict(stage_counts),
+            "hardware_status": dict(hardware_counts),
+            "invalid_lifecycle_events": invalid_events,
+            "max_gpu_skew_ms": GPU_SKEW_NS / 1e6,
+            "max_wall_disagreement_ms": WALL_TOLERANCE_MS,
+        },
+        "interpretation": "gpu_round.gpu_elapsed_ms measures the stream marker span; gpu_round.thread_cpu_ms "
+        "measures host thread CPU during submission. Transfers belong to their originating round. "
+        "Hardware samples describe a point in time. Open KFD queues and allocated VRAM identify "
+        "clients; their presence alone cannot establish GPU execution or contention. An unsampled "
+        "execution path has no graph or block attribution. KFD eviction deltas cover hardware sampling "
+        "intervals and identify the host PID whose counter increased. Overlap alone does not identify "
+        "the eviction trigger or attribute the full delta to one round.",
+    }
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--round-log", type=Path, action="append")
@@ -1207,7 +1832,21 @@ def main(argv=None):
         help="optional Pi tool-cycle JSONL files, joined by response or physical HTTP attempt identity",
     )
     parser.add_argument("--health", type=Path, action="append")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--decode-request-id",
+        help="Internal request SHA-256 for every retained scheduler round",
+    )
     parser.add_argument(
+        "--gpu-log",
+        type=Path,
+        action="append",
+        help="Host GPU sample JSONL, including rotations",
+    )
+    parser.add_argument(
+        "--gpu-device", help="Exact host PCI address matching the serving GPU"
+    )
+    mode.add_argument(
         "--request-id",
         help="Hashed HTTP, external, internal or client-attempt ID for first-output analysis",
     )
@@ -1216,7 +1855,73 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.threshold_ms <= 0:
         parser.error("threshold must be positive")
-    events, bad_events = read_records(args.cache_log, SCHEMA)
+    if (args.gpu_log or args.gpu_device) and not (
+        args.decode_request_id
+        and args.gpu_log
+        and args.gpu_device
+        and PCI_BDF.fullmatch(args.gpu_device)
+    ):
+        parser.error(
+            "--gpu-log requires --decode-request-id and a valid --gpu-device PCI address"
+        )
+    if args.decode_request_id:
+        if not (HEX_ID.fullmatch(args.decode_request_id) and args.round_log):
+            parser.error(
+                "--decode-request-id requires a lowercase SHA-256 digest and --round-log"
+            )
+        if args.pi_lineage_log or args.pi_tool_cycle_log:
+            parser.error("Pi lineage and tool cycle logs require --request-id")
+        rounds, bad_rounds = read_records(
+            args.round_log,
+            ROUND_SCHEMA,
+            keep=lambda row: row.get("request_id") == args.decode_request_id,
+        )
+        lives = {
+            (r.get("cache_trace_id"), r.get("pid"))
+            for r in rounds
+            if isinstance(r.get("cache_trace_id"), str) and type(r.get("pid")) is int
+        }
+        events, bad_events = read_records(
+            args.cache_log,
+            SCHEMA,
+            keep=lambda row: (
+                isinstance(row.get("trace_id"), str)
+                and type(row.get("pid")) is int
+                and (row["trace_id"], row["pid"]) in lives
+            ),
+        )
+        times = [
+            r["monotonic_ns"] for r in rounds if type(r.get("monotonic_ns")) is int
+        ]
+        low, high = (
+            (min(times) - GPU_SKEW_NS, max(times) + GPU_SKEW_NS) if times else (0, -1)
+        )
+        # Preserve the first valid observation for each relevant boot even
+        # outside this time window, to distinguish old samples from a wrong host.
+        boot_ids = {_digest_field(row.get("clock_id")) for row in events} - {None}
+        observed_boots = set()
+
+        def keep_gpu(row):
+            boot = _digest_field(row.get("clock_id"))
+            if (
+                row.get("pci_bdf") != args.gpu_device
+                or boot not in boot_ids
+                or type(row.get("monotonic_ns")) is not int
+                or type(row.get("observed_at_ms")) is not int
+                or not 0 <= row["observed_at_ms"] <= MAX_SAFE_NUMBER
+            ):
+                return False
+            first = boot not in observed_boots
+            observed_boots.add(boot)
+            return first or low <= row["monotonic_ns"] <= high
+
+        gpu, bad_gpu = read_records(args.gpu_log or [], GPU_SCHEMA, keep=keep_gpu)
+        result = analyze_decode(
+            rounds, events, args.decode_request_id, gpu, gpu_device=args.gpu_device
+        )
+        result["coverage"]["invalid_records"] = bad_rounds + bad_events + bad_gpu
+    else:
+        events, bad_events = read_records(args.cache_log, SCHEMA)
     health_rows = [json.loads(path.read_text()) for path in args.health or []]
     if args.request_id:
         if not HEX_ID.fullmatch(args.request_id):
@@ -1231,13 +1936,23 @@ def main(argv=None):
             invalid_pi_records=bad_pi,
         )
         if args.pi_tool_cycle_log:
-            cycles, bad_cycles = read_records(args.pi_tool_cycle_log, PI_TOOL_CYCLE_SCHEMA)
-            external = {value for row in result["timeline"] if (value := _digest_field(row.get("external_request_id")))}
-            attempts = {value for row in result["timeline"] if (value := _digest_field(row.get("client_attempt_id")))}
+            cycles, bad_cycles = read_records(
+                args.pi_tool_cycle_log, PI_TOOL_CYCLE_SCHEMA
+            )
+            external = {
+                value
+                for row in result["timeline"]
+                if (value := _digest_field(row.get("external_request_id")))
+            }
+            attempts = {
+                value
+                for row in result["timeline"]
+                if (value := _digest_field(row.get("client_attempt_id")))
+            }
             result["client_tool_cycles"] = analyze_pi_tool_cycles(
                 cycles, args.request_id, external, attempts, invalid_records=bad_cycles
             )
-    else:
+    elif not args.decode_request_id:
         if args.pi_lineage_log:
             parser.error("--pi-lineage-log requires --request-id")
         if args.pi_tool_cycle_log:

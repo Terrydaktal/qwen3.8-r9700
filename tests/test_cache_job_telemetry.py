@@ -873,3 +873,35 @@ def test_standalone_cache_tools_need_no_installed_lab_package(tmp_path, loading)
         "qwen-chat-cache-v1" if loading == "flush_helper" else "usage:"
     ) in result.stdout
     assert not list(tmp_path.glob("*jsonl"))
+
+def test_execution_path_reports_mode_allocator_changes_and_refresh_without_device_reads(recorder):
+    path = {"scheduler_mamba_status": "complete", "scheduler_mamba_column": 28,
+            "scheduler_mamba_blocks": [[6, 40], [7, 50]]}
+    context = {"request_id": REQUEST, "round": 17, "computed_tokens": 47798}
+    output = SimpleNamespace(
+        num_scheduled_tokens={"engine-request-id": 8}, total_num_scheduled_tokens=8,
+        qwen_fair={"cache_timing_context": context, "scheduler_mamba": path},
+    )
+    runner = SimpleNamespace(model_state=SimpleNamespace(_align_mode=True))
+    full = SimpleNamespace(name="FULL")
+    telemetry.record_execution_path(runner, output, full)
+    context["round"] = 18
+    telemetry.record_execution_path(runner, output, full)
+    context["round"] = 19
+    output.qwen_fair["scheduler_mamba"] = {**path, "scheduler_mamba_blocks": [[6, 44], [7, 55]]}
+    telemetry.record_execution_path(runner, output, full)
+    context["round"] = 20
+    telemetry.record_execution_path(runner, output, SimpleNamespace(name="PIECEWISE"))
+    context["round"] = 128
+    telemetry.record_execution_path(runner, output, SimpleNamespace(name="PIECEWISE"))
+    context["round"] = 129
+    output.qwen_fair.pop("scheduler_mamba")
+    telemetry.record_execution_path(runner, output, None)
+    events = [r for r in rows(recorder) if r["stage"] == "round_execution_path"]
+    assert [r["round"] for r in events] == [17, 19, 20, 128, 129]
+    assert [r["graph_mode"] for r in events] == ["full", "full", "piecewise", "piecewise", "unavailable"]
+    assert events[0]["scheduler_mamba_blocks"] == [[6, 40], [7, 50]]
+    assert events[1]["scheduler_mamba_blocks"] == [[6, 44], [7, 55]]
+    assert all(r["request_id"] == REQUEST and r["worker_mamba_status"] == "device_only" for r in events)
+    assert events[-1]["scheduler_mamba_status"] == "unavailable"
+    assert "scheduler_mamba_blocks" not in events[-1]
