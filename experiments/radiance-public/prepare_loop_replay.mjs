@@ -34,7 +34,7 @@ try {
   const loader = new sdk.DefaultResourceLoader({
     cwd, agentDir, settingsManager: settings, noContextFiles: true, noExtensions: true,
     noThemes: true, noPromptTemplates: true,
-    appendSystemPrompt: [path.join(integrations, "qwen-radiance-operating-prompt.md")],
+    appendSystemPrompt: [path.join(integrations, "prompts/qwen-radiance-operating-prompt.md")],
     additionalExtensionPaths: [
       path.join(integrations, "qwen-tool-output-condense.mjs"),
       path.join(integrations, "qwen-tool-turn-rehydrate.mjs"),

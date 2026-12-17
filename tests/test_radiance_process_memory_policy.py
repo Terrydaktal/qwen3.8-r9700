@@ -15,7 +15,8 @@ import pytest
 from qwen_r9700_lab import radiance_memory as memory
 
 ROOT = Path(__file__).resolve().parents[1]
-BOOTSTRAP = ROOT / "experiments/radiance-public/bootstrap_radiance_release.py"
+RUNTIME = Path("runtime/radiance")
+BOOTSTRAP = ROOT / RUNTIME / "bootstrap_radiance_release.py"
 
 
 def thp_state():
@@ -112,36 +113,36 @@ def test_binding_refresh_preserves_only_reviewed_compatible_predecessors(
     extended = "extended_context" in manifest["runtime"]
     sources = {
         *(
-            Path("experiments/radiance-public") / name
+            RUNTIME / name
             for name in manifest["runtime"]["release_files"]
         ),
         *(
             (
                 Path("src/qwen_r9700_lab")
                 if (ROOT / "src/qwen_r9700_lab" / name).is_file()
-                else Path("experiments/radiance-public")
+                else RUNTIME
             )
             / name
             for name in manifest["runtime"]["chat_storage"]["modules"]
         ),
         *(
-            Path("experiments/radiance-public") / name
+            RUNTIME / name
             for name in (
                 "update_chat_snapshot_bindings.py",
-                "snapshot-abi.json",
                 "snapshot-abi-chat-cache-v1.json",
                 "patch_streaming_snapshot.py",
                 "launch_public_clean_snapshot_server.sh",
                 "optimized_pi_release.py",
             )
         ),
+        Path("experiments/radiance-public/snapshot-abi.json"),
         Path("scripts/pi-radiance-launch-helper"),
     }
     for relative in sources:
         target = tmp_path / relative
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes((ROOT / relative).read_bytes())
-    isolated_base = tmp_path / "experiments/radiance-public"
+    isolated_base = tmp_path / RUNTIME
     inherited_predecessor = "1" * 64
     predecessors = manifest["runtime"]["memory_report"]["compatible_runtime_abis"]
     assert inherited_predecessor not in predecessors

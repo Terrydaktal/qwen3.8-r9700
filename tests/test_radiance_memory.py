@@ -516,7 +516,7 @@ def test_launcher_accepts_only_explicit_telemetry_compatible_runtime(tmp_path, r
     launcher = (root / "scripts/pi-radiance-launch-helper").read_text()
     remote = launcher.split("<<'REMOTE_BACKEND'\n", 1)[1].split("\nREMOTE_BACKEND\n", 1)[0]
     function = remote[
-        remote.index("validate_backend() {") : remote.index("\nif podman container exists")
+        remote.index("validate_container() {") : remote.index("\nvalidate_endpoint() {")
     ]
     current, previous, unknown, pre_report = "a" * 64, "b" * 64, "c" * 64, "d" * 64
     selected = {
@@ -567,7 +567,7 @@ podman() { cat "$inspect_file"; }
 curl() { printf '%s' '{"data":[{"id":"test-model"}]}'; }
 """
         + function
-        + "\nvalidate_backend\n"
+        + "\nvalidate_container\n"
     )
     result = subprocess.run(["bash", "-s"], input=script, text=True, capture_output=True)
     assert (result.returncode == 0) is valid

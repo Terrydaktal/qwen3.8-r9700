@@ -45,7 +45,7 @@ METRICS = {
 }
 PHASES = Path("/dev/shm/qwen-radiance-fair-public-phases.json")
 MEMORY = Path("/dev/shm/qwen-radiance-memory-v1/report.json")
-CACHE_ROOT = Path("/home/lewis/.cache/qwen-radiance-public-clean-snapshot-v1")
+CACHE_ROOT = Path("/mnt/ai-nvme/llm/qwen/cache/qwen3.8")
 
 
 def emit(**value):

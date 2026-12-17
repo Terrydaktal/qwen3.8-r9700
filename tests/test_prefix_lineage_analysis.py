@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 import test_first_output_telemetry_analysis as timeline_tests
+from pi_client_paths import pi_client_root
 from test_first_output_telemetry_analysis import (
     EXTERNAL,
     HTTP,
@@ -772,7 +773,7 @@ def test_real_pi_module_records_can_be_joined_to_backend_without_http_requests(
     analyzer,
 ):
     module = (
-        Path(__file__).resolve().parents[1] / "integrations/pi/qwen-prefix-lineage.mjs"
+        pi_client_root() / "integrations/pi/qwen-prefix-lineage.mjs"
     ).as_uri()
     script = f"""
 import {{ createPrefixLineage }} from {json.dumps(module)};

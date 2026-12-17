@@ -21,7 +21,8 @@ import uuid
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-RUNTIME = ROOT / "experiments/radiance-public"
+RUNTIME = ROOT / "runtime/radiance"
+EXPERIMENTS = ROOT / "experiments/radiance-public"
 MODEL = "qwen3.8-27b-uncensored-mxfp4-public-snapshot-candidate"
 EXPERIMENTAL_WORKER = "experimental_runtime_worker.py"
 HOST_EMBEDDING = "host_embedding.py"
@@ -95,6 +96,9 @@ OPTIONS
     --engine NAME      podman (the supported container runtime).
     --port PORT        Local API port (default: 8080).
     --head MODE        global512 (default), global256 or full-bf16.
+    --experimental-tool-json  Use the experimental tagged JSON tool parser for serve.
+    --compact-tool-json  Use the experimental compact JSON tool grammar for serve.
+                       Ordinary chats use the native Qwen XML tool parser.
     --dry-run          Print the container command; do not prepare or launch it.
     --ssh HOST         Forward a remote Coherence backend over SSH for Pi.
     --remote-state P   Remote state directory (default: ~/.local/state/vllm-coherence).
@@ -347,7 +351,7 @@ def performance_experiments(args):
             continue
         binding = {
             "sources": {
-                source: digest(RUNTIME / source) for source in PERFORMANCE_SOURCES[name]
+                source: digest(EXPERIMENTS / source) for source in PERFORMANCE_SOURCES[name]
             },
         }
         if build:
@@ -386,10 +390,25 @@ def check_performance_state(state, bindings):
             )
 
 
+def integration_source(name):
+    """Resolve serving sources behind the existing released integration keys."""
+    source = ROOT / name
+    if source.is_relative_to(EXPERIMENTS):
+        return RUNTIME / source.relative_to(EXPERIMENTS)
+    return source
+
+
 def snapshot_identity(spec, host_embedding=False, performance=None):
     binding = {
         "release": spec["sha256"],
-        "integration": {n: digest(ROOT / n) for n in spec["patch_files"]},
+        "integration": {
+            n: digest(integration_source(n))
+            for n in spec["patch_files"]
+            if n not in (
+                "runtime/radiance/radiance_compact_json_tool_parser.py",
+                "runtime/radiance/radiance_compact_json_reasoning.py",
+            )
+        },
         "schema": "urn:coherence:snapshot:v1",
     }
     if host_embedding:
@@ -450,7 +469,7 @@ def _prepare(
     private_directory(patches)
     names = spec["patch_files"]
     for relative in names:
-        source = ROOT / relative
+        source = integration_source(relative)
         if (
             source.is_symlink()
             or digest(source) != spec["integration_sha256"][relative]
@@ -528,6 +547,20 @@ def _prepare(
 
 
 def serving_command(args, connection):
+    tool_parser = args.experimental_tool_parser or "qwen3_xml"
+    reasoning_parser = "qwen3"
+    parser_plugins = []
+    tool_format = "xml"
+    if args.experimental_tool_parser:
+        tool_format = "json"
+        parser_plugins.extend(
+            ["--tool-parser-plugin", f"/patches/{tool_parser}_tool_parser.py"]
+        )
+    if tool_parser == "radiance_compact_json":
+        reasoning_parser = "radiance_compact_json"
+        parser_plugins.extend(
+            ["--reasoning-parser-plugin", "/patches/radiance_compact_json_reasoning.py"]
+        )
     state = state_path(args.state)
     profile = read_json(RUNTIME / "runtime-radiance-1.0.16.json")
     abi = connection["abi"]
@@ -665,6 +698,11 @@ def serving_command(args, connection):
         "-v",
         f"{state}/runtime/support/libhsa-runtime64.so.1.21.0:/opt/rocm/core-7.14/lib/libhsa-runtime64.so.1.21.0:ro",
     ]
+    if tool_parser == "radiance_compact_json":
+        # vLLM imports the plugin by filename. Its sibling base class must be
+        # importable after the bootstrap replaces PYTHONPATH and execs vLLM.
+        base = state / "patches/radiance_json_tool_parser.py"
+        command += ["-v", f"{base}:/opt/vllm/lib/python3.12/site-packages/{base.name}:ro"]
     worker = "optimized_d7_worker.OptimizedWorker"
     if host_embedding:
         worker = "experimental_runtime_worker.ExperimentalRuntimeWorker"
@@ -681,7 +719,7 @@ def serving_command(args, connection):
         )
         sources = [ROOT / "tools" / PERFORMANCE_WORKER]
         for name in PERFORMANCE_SOURCES.keys() & performance.keys():
-            sources.extend(RUNTIME / source for source in PERFORMANCE_SOURCES[name])
+            sources.extend(EXPERIMENTS / source for source in PERFORMANCE_SOURCES[name])
         for source in sorted(set(sources)):
             if ":" in str(source) or "\n" in str(source):
                 raise ValueError("invalid performance source mount path")
@@ -744,10 +782,11 @@ def serving_command(args, connection):
         "--mamba-cache-mode",
         "align",
         "--enable-auto-tool-choice",
+        *parser_plugins,
         "--tool-call-parser",
-        "qwen3_xml",
+        tool_parser,
         "--reasoning-parser",
-        "qwen3",
+        reasoning_parser,
         "--enable-per-request-metrics",
         "--enable-force-include-usage",
         "--enable-prompt-tokens-details",
@@ -756,7 +795,7 @@ def serving_command(args, connection):
         "--chat-template",
         "/patches/qwen-fixed-v22.3.jinja",
         "--default-chat-template-kwargs",
-        '{"reasoning_effort":"xhigh"}',
+        json.dumps({"reasoning_effort": "xhigh", "tool_call_format": tool_format}),
         "--compilation-config",
         '{"cudagraph_mode":"PIECEWISE","cudagraph_capture_sizes":[1,2,4,8]}',
     ]
@@ -778,6 +817,19 @@ def main(argv=None):
     )
     parser.add_argument("--model")
     parser.add_argument("--draft")
+    tool_formats = parser.add_mutually_exclusive_group()
+    tool_formats.add_argument(
+        "--experimental-tool-json",
+        dest="experimental_tool_parser",
+        action="store_const",
+        const="radiance_json",
+    )
+    tool_formats.add_argument(
+        "--compact-tool-json",
+        dest="experimental_tool_parser",
+        action="store_const",
+        const="radiance_compact_json",
+    )
     parser.add_argument("--experimental-host-embedding", action="store_true")
     parser.add_argument("--experimental-prompt-lookup", action="store_true")
     parser.add_argument("--experimental-prompt-lookup-skip-draft", action="store_true")
@@ -805,6 +857,8 @@ def main(argv=None):
     if remainder and args.command not in ("pi", "cache"):
         parser.error("unexpected arguments: " + shlex.join(remainder))
     try:
+        if args.experimental_tool_parser and args.command != "serve":
+            raise ValueError("experimental tool parsers require serve")
         state = state_path(args.state)
         host_embedding = args.experimental_host_embedding
         performance, args.performance_builds = performance_experiments(args)

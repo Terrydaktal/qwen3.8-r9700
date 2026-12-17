@@ -115,12 +115,16 @@ def call(worker, action, *args):
                 physical = int(tables[gid][0, col].item())
                 layers = []
                 if physical <= 0:
-                    group_list.append({"group": gid, "physical": physical, "layers": []})
+                    group_list.append(
+                        {"group": gid, "physical": physical, "layers": []}
+                    )
                     continue
                 for name in config.kv_cache_groups[gid].layer_names:
-                    conv, ssm = runner.vllm_config.compilation_config.static_forward_context[
-                        name
-                    ].kv_cache
+                    conv, ssm = (
+                        runner.vllm_config.compilation_config.static_forward_context[
+                            name
+                        ].kv_cache
+                    )
                     layers.append(
                         {
                             "layer": name,
@@ -128,7 +132,9 @@ def call(worker, action, *args):
                             "ssm": digest(ssm[physical]),
                         }
                     )
-                group_list.append({"group": gid, "physical": physical, "layers": layers})
+                group_list.append(
+                    {"group": gid, "physical": physical, "layers": layers}
+                )
 
         capture("before")
         out = original(batch, tables, config, computed)

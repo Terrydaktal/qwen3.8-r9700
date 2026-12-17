@@ -1,0 +1,732 @@
+{
+  "schema": "qwen-radiance-durable-hybrid-snapshot-abi-v4",
+  "target": {
+    "repository": "just1moremodel/Qwen3.8-27B-Uncensored-MXFP4-awq",
+    "revision": "d706d7c2694813248d3ee73b268435ab2bbc7d45",
+    "source_weights_sha256": "3305a30e8a12ac766c386c29e4f294d3459cb68308609eee5676f86fd1065eae",
+    "deployed_shards": {
+      "model-00001-of-00004.safetensors": "54d83c1d36631de231876217a8e0c2483eccee8746369a482b79442bdfc5d958",
+      "model-00002-of-00004.safetensors": "094b67e8e149392b6f9d3b81d97620824c365b0a1235bf9bdcbd7af3d199df5c",
+      "model-00003-of-00004.safetensors": "e957545e9f4a100ba8a20a8cf459da9cffaff112c6a49c64e101c7870b79a21c",
+      "model-00004-of-00004.safetensors": "952cf4337f984ddefc8abf474f47de5f06c56eba6eb37aa196ee916ececbf2bf",
+      "model.safetensors.index.json": "a3f4a5f8e00c860b2d133b6b84b02a07263b4b58422599c620ef270539e2a540"
+    },
+    "config_sha256": "a85ace9fc8676e2cf043406df6cc3fa06d2d1b7cd57308c72c9e3cb879ee1100",
+    "tokenizer_sha256": "0997f410c57a1f4e53b09e4be8f4a172d90edd9564368fb0847030937229b9f3",
+    "chat_template_sha256": "c3cf9e34abf4f9e36c2d72165aa9c132d3e2a725b6c2586aaa3a8af9d7a81041"
+  },
+  "drafter": {
+    "repository": "tcclaviger/Qwen3.8-27B-DFlash2-FP8",
+    "revision": "ee0cb26a8279b7910cc28d82a8a3e15e4728d56f",
+    "weights_sha256": "7dbb99a8d0120f502e66b256aa7c0866d933ceeee4a02463d9db591811e8404e",
+    "config_sha256": "5b5668a00b26aaebd88c7e3d961f7d1cdef025867fee158dfccb84f29fd8caec"
+  },
+  "runtime": {
+    "image": "docker.io/magiccodingman/vllm-radiance:1.0.16",
+    "image_digest": "sha256:83a9dc02a8f8e75aabe81366d36ebaa2e35fcbe181cacf8e8e0a4cef4ebccbcc",
+    "image_id": "4adbeb66552ed76b329734ee5e830d79ed22961662b886e5029c9920d1bdb7cf",
+    "source_commit": "f295b9ef51ad413a68e4192371e0377741a354ce",
+    "package_versions": {
+      "vllm": "0.28.0",
+      "torch": "2.12.0+rocm7.14",
+      "triton": "3.7.1+gitf0b55c07",
+      "amd-aiter": "0.1.20",
+      "transformers": "5.15.0",
+      "xgrammar": "0.2.3"
+    },
+    "kernel_hashes": {
+      "radiance_mxfp4_fp8.so": "8c895e15556970efeb325b3930807dbb41d9149058e29c9d9cbe497ecd7dcd51",
+      "r4d.so": "daa7a3bf79d2a1e0a7909a6ed9ddac2f0f3ac74b878569f4eabc2ccae839aecc"
+    },
+    "kernel_environment": {
+      "RADIANCE_MXFP4": "1",
+      "RADIANCE_MXFP4_W4A8": "1",
+      "RADIANCE_MXFP4_W4A8_MIN_M": "0",
+      "RADIANCE_MXFP4_DECODE_MAX_M": "64",
+      "RADIANCE_MXFP4_TN4_MIN_M": "2048",
+      "RADIANCE_MXFP4_WPERM": "1",
+      "RADIANCE_MXFP4_DECODE_NT": "1",
+      "RADIANCE_MXFP4_A_TILED_MIN_M": "0",
+      "RADIANCE_GDN_NORM_QUANT": "0",
+      "RADIANCE_NORMQUANT_FUSION": "0",
+      "RADIANCE_FP8_STREAM": "0",
+      "RADIANCE_FAST_DRAFT": "1",
+      "RADIANCE_DRAFT_RERANK": "80",
+      "RADIANCE_VERIFY_HEAD": "1",
+      "RADIANCE_VERIFY_HEAD_MAX_M": "32",
+      "RADIANCE_DYNAMIC_WIDTH": "0",
+      "VLLM_USE_V2_MODEL_RUNNER": "1",
+      "QWEN_STOCK_GDN_LAZY": "0",
+      "RADIANCE_MXFP4_HOIST_QUANT": "1",
+      "RADIANCE_MXFP4_TRACED_QUANT": "0",
+      "RADIANCE_MXFP4_PUREQUANT": "0",
+      "RADIANCE_GDN_LAZY": "0",
+      "TORCHINDUCTOR_EMULATE_PRECISION_CASTS": "1",
+      "RADIANCE_VERIFY_HEAD_GLOBAL_TOPK": "512"
+    },
+    "deterministic_offload_hashes": {
+      "PYTHONHASHSEED": "0"
+    },
+    "bounded_sliding_lookup_and_settled_tail_patch": {
+      "path": "patch_streaming_snapshot.py",
+      "sha256": "d3f67e813275bf8331e2d586e74c6e466307d39f0953396431c8c00c501259dd"
+    },
+    "release_files": {
+      "bootstrap_radiance_release.py": "e778eec05a516d46547973a1bddc22583f555bb32f45fea9a4d1d37750607ff5",
+      "qualified_speed_release.py": "0b721dbf4ce15d317de7b9e58f8ffdcb2bcae965ba4639bdd46665fcfd2e91b9",
+      "qualified-speed-release.json": "a5e184baafc49d9ebe0cc6cb80f6dc5c4a22030fe23b0cd32cddcdb85eadd102",
+      "speed_candidate_worker.py": "5558b139f33bdbae1539f06272be39fd8dee2abf80a3d76fbf1fbb21fcfda3fc",
+      "runtime-radiance-1.0.16.json": "a675da0db7c2c64a58762e90874eeab6a9319db8d34effa813f0e316d2203675",
+      "radiance_request_guard.py": "f6cae439345513c517d4b2c4967321a7f8710136883d2d8b931e8e3b05242ee6",
+      "patch_verify_head_memory.py": "368c9f59d7afa8149bdf6365b9178c03ebf96dd0ff78340464bab0c71e03de48",
+      "patch_dflash_sampling_rng.py": "06f7579dd1ca1a36f910256dd4304f9d7ae7fe16b49aeb756668b5cd856786a6",
+      "patch_dflash_response_cache.py": "65b63fb943d42ae0e7661fee72abaf37d174c1eee3ce08cfe26b851f4a51b1b0",
+      "radiance_response_end.py": "8b344d6ca09004f7e5ee0caa34fc7d91458c1c86be35e56643423b83e781320e",
+      "radiance_response_offload.py": "78e72e64c24f9445e04233b3a2c77ce4f0bfa98fe7cef298ec614cd4c1bd8c71",
+      "patch_draft_head_initialization.py": "b414d8477256e5b294460fb60e6aa1f70e5fee636c0bf0b4d4faa835992cd3a5",
+      "patch_gdn_initial_prefill.py": "08ee2400af3d35703d9ae9bef931d863c7cbf4009d479a5ce3346fbaae64c86a",
+      "patch_gdn_extreme_decay.py": "fe976580b26f83fc0051c0afe1ce0eb9bd7b4391bec9a956e16df20c212cf04e",
+      "gdn_extreme_decay_reference.hip": "174152c14314ab28e5f6ab7cb400b7d04f9a6d71df7534d4d4ad5b0fc46a1695",
+      "qwen-fixed-v22.3.jinja": "6e1439c913ad7df4a966493ad70de7e7fc5a548d41bbe417c1571f766603629b",
+      "optimized-release.json": "08f7c01c7461ea480a5e5de608fbf914ed261d14c3c1a61ca8e07d30fc64accc",
+      "optimized_pi_release.py": "264d2acad78642f6bcb29220ee855105bf9d3f38633c8c0cae428c1c750f287d",
+      "m1_arithmetic_release.py": "a24ac6eee704903f7c68703a15221673d1484313ba91bdbb67888353ae80b174",
+      "mxfp4_fold_precision.py": "842e367491460b343aa834094ac417c3ed2f083be82f01714df2ec3d06c0418d",
+      "patch_gdn_stable_softplus.py": "2fa5c75d4ea177d83295aafcc4801308f5bd53bdd3e4ec25c58368188034e94b",
+      "probe_m1_arithmetic_repairs.py": "66612c98a67feb089781c094a3a146f2985a56f977ca419573cf9b0c8dd4c708",
+      "stock_gdn_scan_kernel.py": "be8533624e435fe138237b06cecd12848773e88bf0b36e48a921a032111d887b",
+      "attention_precision.py": "166134578e80aa5e4039cb939cd3100edef1312128d120475fbd2cdceb6ba6e9",
+      "attention_precision_release.py": "b5e658decba5061626c5d6d80f289c45d11a86adbbc6699da880e275f86e5561",
+      "attention_precision_runtime.py": "fe0d23cf552dd4e43d8890ad571b493de33d53239ce7723b004d90e10b74fa1d",
+      "build_stock_m1_attention_shared.py": "71dab25a71174d36f900d49fb7887c82c384b151ffc4cf04bfa482b5f9ff7430",
+      "m1_followup_guards.py": "9b7e4504b86c3c323337ea70c11dcc462017b0221d4d50af228004c09c463049",
+      "stock_m1_attention.py": "057ea0ad3e8d6738e92e9e34fd377f753316c9ef22d736a5c3396d4205e8ed6d",
+      "stock_m1_attention_shared.py": "6e96e916b72f6aa7de948bfc4e520998f33ff30370f0ce62bedabb12b4551066",
+      "probe_stock_m1_attention_shared.py": "e39e3577c83fa5fcba6ee754e730227633c4928ad9dc771b25330d7b9152653a",
+      "probe_attention_precision_repair.py": "b677c86d552302a6ae7a5fa29e8e0136debf1304040fdb96f730d6d2daee4cc4",
+      "probe_attention_precision_oracle.py": "c5879c0daa921f08675aa8c6b410c8150cc69436c8b0853b95fb08fdb777eaed",
+      "probe_m1_attention_precision.py": "1140a0ab72a3019a2cd67283750efebd088224802d4f02c1592e8cce4e1b9ca0",
+      "prefill_attention_alignment.py": "9342dd68eb180b9abaf2afb74419a19298eb846f561f84ec8c9515616c2cd8e4",
+      "prefill_gemm_alignment.py": "f3352144584eb9307888a5460c5c67e294f287d38abd741585f3b7f20f9793b4",
+      "prefill_alignment_runtime.py": "5ab7d95abdb5fa05e63d7f74b738cc01055d6cd0b268fa0666cb499d95363c60",
+      "prepared_prefill_scan.py": "96e2ababcba1bec21272caed31c716c6d81b216485be39961cfe7e053b3a6ea0",
+      "prefill_dynamic_conv.py": "df5afb93747bda97eb6ad367c8c7c93560e8a5f7b9e7b75e16e36962b23601a0",
+      "prefill_activation_tiles.py": "eed3dcde2790b2afade99f36bb67593aa740560e7954dcce6fc0fc203c544a5f",
+      "optimized_stock_norm.py": "6a84b3fd0fdc37adfb1ef598f61b77f2fac23bad884d91de1e5ec5e9943366d4",
+      "optimized_d7_performance.py": "06281ecd15cd3d5cd337961a63836a35004d1436ee03c7000e3e518bebe9f456",
+      "optimized_d7_worker.py": "e9e9948328d039ef38654d5d97e9a1c63d4ed94379ae308bfa52887c70f982b5",
+      "stock_gdn_norm_quant.py": "24bb94804e803f49a21e2a88ddcf30f060a6a133a42cb0d0b94af04bc6d6ac9e",
+      "radiance_verifyhead_global.py": "d92bed94b1a7a5fb76d11e2a1de3aba0b878330041003783cf5ea8087a17641f",
+      "rocr-poll-backoff/runtime.json": "5a8d5c92820ee0e93bb0dd3465f180eedadce9162c99dda2b7c6d517083a4138",
+      "extended-context.json": "6e35aabf1afcf2aab0810d68d5c21f682205e1d5b25accc26b9493357f300907",
+      "extended_context_bootstrap.py": "2a047e2ece9ea1bc17eedeb547b124ecabd6a88284f72e2dd5bd7cd0240ea5a3",
+      "extended_context_prefill.py": "645e5355666c5a0f24c2e9da950079a5fdc8ddb93352285af0024438800feabe",
+      "extended_context_worker.py": "8ff63061a6d25fe9245d568c4f1156bee1347cd453d2a3935e774f25bee68e19",
+      "host_embedding.py": "79540dbed326d69313d87cfa2335859fd1401deb63cc556a7dc5e94ab0d87afa"
+    },
+    "process_memory_policy": {
+      "helper": "radiance_memory.py:disable_transparent_hugepages",
+      "policy": "PR_SET_THP_DISABLE=1; verify PR_GET_THP_DISABLE=1",
+      "scope": "backend process tree before release imports and model initialization",
+      "failure_behavior": "Abort startup before importing GPU/model code if setup or verification fails.",
+      "host_global_policy_changed": false,
+      "per_round_calls": 0,
+      "model_arithmetic_changed": false,
+      "qualification": "CPU fork/exec inheritance and fail-closed startup checks; queue-stall elimination requires live evidence."
+    },
+    "draft_head_initialization": {
+      "installer": "patch_draft_head_initialization.py",
+      "upstream_commit": "https://github.com/GGZ14/vllm-mxfp4/commit/1d76c82699c24ffe537e543dc4da575500d4e639",
+      "source_preimage_sha256": "0de6f82cbf22d7ef6ac254748df60c72b329834fbc839cdb7d8f3cbf337bba92",
+      "source_postimage_sha256": "33ac79c763df528a28674c7f9d2bf0b8e1a3645757e6182210b09137be69adb3",
+      "contract": "Always defer INT2 draft-head packing until the real shared lm_head is passed to first use; unchanged quantizer, target arithmetic and snapshot data layout.",
+      "verification": "CPU lifecycle and installed-source regressions; no new GPU throughput or full-model numerical qualification claimed."
+    },
+    "qualified_speed": {
+      "schema": "urn:coherence:qualified-speed-release:v1",
+      "worker": "speed_candidate_worker.SpeedCandidateWorker",
+      "compilation_config": {
+        "cudagraph_mode": "FULL_AND_PIECEWISE",
+        "cudagraph_capture_sizes": [
+          1,
+          2,
+          4,
+          8
+        ]
+      },
+      "parent_manifest_sha256": "08f7c01c7461ea480a5e5de608fbf914ed261d14c3c1a61ca8e07d30fc64accc",
+      "worker_sha256": "5558b139f33bdbae1539f06272be39fd8dee2abf80a3d76fbf1fbb21fcfda3fc",
+      "qualification_sha256": "6c2f8986561cfb9d11cc8a1bd0c47b7e6f02107a4c7138a00a9a94043060e1b4",
+      "files": {
+        "gemm-tuning-v9/build.json": "956b73245be3905e4108f4ba5aa2895a76e64815358ba1d5aebb9008a8429cdc",
+        "gemm-tuning-v9/probe-001/result.json": "ecb05706280429da2d685db705841109d0abc4cc59a669bf3ada106ec10da578",
+        "gemm-tuning-v9/local_split/radiance_mxfp4_fp8.so": "b451db24d512acd057bec81b954f9197e56a702adaed2b438701ab445ab8a3db",
+        "gemm-tuning-v9/local_split/radiance_mxfp4_fp8.hip": "b58a1e264e6c01d6309cf6b91af9eb7eefa089e8a59d22ba7eef371ab15237d2",
+        "draft-attention-v4-mode1/result.json": "bd4388a4dbb510ffa38157fab412fc599346da69feea0c10cc0e4098b3ec9843",
+        "draft-attention-v4-mode1/unit_w4_s1_occ2.py": "01cf56d3bda4e60a24d2b224847a5e2531dfcd88327b1c3137b2247651f4c5d9",
+        "probe_draft_attention_tuning_v4.py": "6680b6394d394605a1f1c55b1a66cc4fe50f6ee29ae06abb00ffc573cdd4d328",
+        "target-attention-fp8-pf2/build.json": "13954c22fb3a55bbd6be1e244053b8cd78a3f31e1bb6ab35ac7830e83747255b",
+        "target-attention-fp8-pf2/packed3_pf2.hip": "4f9061f18274575395216871acab9a8a1c3dab9fc9fc78e47252b8b7603ad683",
+        "target-attention-fp8-pf2/packed3_pf2.so": "66579eb1170f15072e8a76895d9f2cf5109c1638f4f8da2373c2b3bc67ad834e",
+        "target-attention-fp8-pf2/probe-001/result.json": "82159ba0a266fb90c752708fcbe2b747ebdbabfdd2d0849addb4ec431a46cd07"
+      },
+      "environment": {
+        "QWEN_SPEED_FULL_GRAPH_CAPTURE": "1",
+        "QWEN_SPEED_TARGET_GEMM_BUILD": "/work/gemm-tuning-v9",
+        "QWEN_SPEED_DRAFT_ATTN_AB": "1",
+        "QWEN_SPEED_DRAFT_ATTN_SOURCE": "/work/draft-attention-v4-mode1/unit_w4_s1_occ2.py",
+        "QWEN_SPEED_DRAFT_ATTN_GENERATOR": "/work/probe_draft_attention_tuning_v4.py"
+      },
+      "target_attention": {
+        "recipe": "fp8-prefetch-two",
+        "build": "/work/target-attention-fp8-pf2"
+      }
+    },
+    "optimized_d7": {
+      "manifest_sha256": "08f7c01c7461ea480a5e5de608fbf914ed261d14c3c1a61ca8e07d30fc64accc",
+      "state_layout": "existing-nine-slot",
+      "worker": "optimized_d7_worker.OptimizedWorker",
+      "arithmetic": {
+        "repair_sha256": "64295d52dafeb4e9231157c925e329c78f07303cf67efc2cc7724d034b23c042",
+        "performance_sha256": "6372548a7be4359774a6693a232c0d3359761a1d2b922df079dc71a098b2a9b4",
+        "precision_casts": "preserve eager BF16 rounding during compilation",
+        "state_layout": "existing-nine-slot",
+        "target_head": "full BF16 with qualified M4-pair dispatch",
+        "m1_arithmetic": {
+          "gdn_softplus": "FP32 log1p(exp(x)); same M1/M8/prefill recurrence",
+          "mxfp4_fold": "exact E4M3 exponent differences -6..8; wider spans per-block",
+          "sources": {
+            "mxfp4_fold_precision.py": "842e367491460b343aa834094ac417c3ed2f083be82f01714df2ec3d06c0418d",
+            "patch_gdn_stable_softplus.py": "2fa5c75d4ea177d83295aafcc4801308f5bd53bdd3e4ec25c58368188034e94b",
+            "stock_gdn_scan_kernel.py": "be8533624e435fe138237b06cecd12848773e88bf0b36e48a921a032111d887b"
+          },
+          "gemm_binary": "d8cc959724c8fbf29ce17b552b4190320ca4c3fe02f4c405d7767dc9bef67676"
+        },
+        "attention_precision": {
+          "query_key": "exact BF16 operands, FP32 dot, post-dot scale",
+          "probability_value": "FP32 softmax, high+residual 16-bit probability terms; exact storage widening",
+          "partials": "FP32 unnormalised split output and denominator; one final BF16 rounding",
+          "cache_format": "OCP E4M3/uint8 or BF16; FNUZ rejected",
+          "packed_gdn": "existing packed inner state layout; non-overlapping outer slots",
+          "native_sha256": "ee3478c1f28732b47e35076ee749aee28e1e69d8586069efc7714dfb6d6d9625",
+          "shared_sha256": "4ec21250a614e9c33d1bb26d57e2f4015457f57d35a712a55b43ebbd9bf92f4d"
+        },
+        "normalization_consistency": {
+          "profile": "/qualification/diagnostics/norm-consistency-v2/contract.json",
+          "profile_sha256": "cef15a0dc015246129ff54fb4f297c85ced7bd0bc7c5fa9ae0a459a80924356d",
+          "hidden_norm": "M1 512-lane reduction for every admitted row count",
+          "gdn_norm": "M1 four-adjacent-components per lane; final BF16 boundary",
+          "norm_binary_sha256": "3398d352ea865686c6f4724fa1c26647d4ab93f79ebbe5fd956492f29d37afe5",
+          "gdn_source_sha256": "75d1cafebf59ce444508f49a4c19a3eee47442d6eb2c20a5efc8b0042f73218c"
+        },
+        "prefill_alignment": {
+          "attention": "same per-query TILE16, M1 split boundaries and FP32 merge order as decode",
+          "output_projections": "four contiguous 128-coefficient-aligned K ranges; ordered FP32 merge then BF16",
+          "final_normalization": "qualified M1 residual normalization for prefill and decode",
+          "attention_binary_sha256": "0b3c3d15141fef544a6e3629820ef2d834ade7c0491ebdffcfa5b6de5c01ba1c",
+          "projection_binary_sha256": "35a81d707a2512cfc69b3f52fcc2f841d9cf089e2c001b9cc8fbc7067b7563a2",
+          "snapshot_compatibility": "previous prefill states must be rebuilt; token histories remain valid"
+        }
+      },
+      "arithmetic_evidence_scope": "Pinned single-R9700 prefill/decode forced-token samples and independent operator checks; not a universal proof or loop-rate measurement.",
+      "admission_changes": [
+        {
+          "file": "preflight/tp1-lazy-backport-v1/bundle-existing-v1/runtime/stock_m1_attention.py",
+          "old_sha256": "a4b2780ea07ac2996c48c014f5abc4e42454dd62cd706d6920899d2bbaccd66f",
+          "new_sha256": "47d7add2e465e50550172fe1b59ee297d9d995326c1c1e041adff5e509751e0b",
+          "scope": "Admit graph-padded buffers and slice their live query/output prefix; unchanged native attention arithmetic and existing state layout. Earlier numerical evidence covers the parent implementation."
+        }
+      ],
+      "target_head": {
+        "mode": "global512",
+        "candidate_count": 512,
+        "selection": "full-vocabulary INT2 top-512 then BF16-weight rerank",
+        "fallback": "installed corrected full BF16 head with qualified M4-pair dispatch",
+        "approximate": true,
+        "source_sha256": "d92bed94b1a7a5fb76d11e2a1de3aba0b878330041003783cf5ea8087a17641f",
+        "cache_state": "unchanged for an identical processed token prefix",
+        "candidate_depth_qualification": {
+          "path": "benchmarks/results/head-candidate-depth-20260924.json",
+          "sha256": "f5bf7716abde5eac07ed0fb09d4e8cd39122f9ec759b257d3124a294f2973c0c",
+          "scope": "Paired Global-256/512/full-head comparison on 12015 Pi prediction rows, temperature 1, top-p 0.95, top-k 40. Approximate candidate retention; no universal or full-model equivalence claim."
+        }
+      },
+      "attention_boundary_qualification": {
+        "path": "/qualification/diagnostics/attention-page-boundary-v1/pi-comparison.json",
+        "sha256": "afeed5c1f6216dbe45a273bce72e4a5b707d23133322b71d32779fabc9114dd2",
+        "scope": "Exact sampled M1 attention outputs and natural Pi output agreement at 0K/60K/200K; no full-vocabulary or universal equivalence claim."
+      },
+      "m1_arithmetic": {
+        "build": "/qualification/diagnostics/m1-arithmetic-20260924/build",
+        "build_sha256": "0bd820287579a1ee29d4dc5654baf098a158abb8b7abff2e92a8bb73be326a72",
+        "qualification": "/qualification/diagnostics/m1-arithmetic-20260924/operators.json",
+        "qualification_sha256": "f2d46320563c776cf6c20ce2495d58568dfb5f486f54b7542e1de2bb22f73942",
+        "contract": {
+          "gdn_softplus": "FP32 log1p(exp(x)); same M1/M8/prefill recurrence",
+          "mxfp4_fold": "exact E4M3 exponent differences -6..8; wider spans per-block",
+          "sources": {
+            "mxfp4_fold_precision.py": "842e367491460b343aa834094ac417c3ed2f083be82f01714df2ec3d06c0418d",
+            "patch_gdn_stable_softplus.py": "2fa5c75d4ea177d83295aafcc4801308f5bd53bdd3e4ec25c58368188034e94b",
+            "stock_gdn_scan_kernel.py": "be8533624e435fe138237b06cecd12848773e88bf0b36e48a921a032111d887b"
+          },
+          "gemm_binary": "d8cc959724c8fbf29ce17b552b4190320ca4c3fe02f4c405d7767dc9bef67676"
+        }
+      },
+      "historical_performance_qualification": {
+        "path": "/qualification/preflight/pi-serving-audit-20260918/evidence/model-tiled-comparison.json",
+        "sha256": "808774acdb7e305f5a4eb4cc3744907ed7629fdc4b70a37215bc4358d9811974",
+        "scope": "320 forced decode rows and prefill; full-vocabulary hashes; no universal proof"
+      },
+      "host_root": "/home/lewis/.local/share/qwen-r9700/optimized-pi/20260928-prefill-speed-v4",
+      "attention_precision": {
+        "build": "/qualification/diagnostics/attention-precision-v1/build",
+        "build_sha256": "29ca302b2acda366b46a02536f7aceea7008d24db75bec6e64a57947d30e43ab",
+        "sources": {
+          "attention_precision.py": "166134578e80aa5e4039cb939cd3100edef1312128d120475fbd2cdceb6ba6e9",
+          "attention_precision_release.py": "b5e658decba5061626c5d6d80f289c45d11a86adbbc6699da880e275f86e5561",
+          "attention_precision_runtime.py": "fe0d23cf552dd4e43d8890ad571b493de33d53239ce7723b004d90e10b74fa1d",
+          "build_stock_m1_attention_shared.py": "71dab25a71174d36f900d49fb7887c82c384b151ffc4cf04bfa482b5f9ff7430",
+          "m1_followup_guards.py": "9b7e4504b86c3c323337ea70c11dcc462017b0221d4d50af228004c09c463049",
+          "stock_m1_attention.py": "057ea0ad3e8d6738e92e9e34fd377f753316c9ef22d736a5c3396d4205e8ed6d",
+          "stock_m1_attention_shared.py": "6e96e916b72f6aa7de948bfc4e520998f33ff30370f0ce62bedabb12b4551066",
+          "probe_stock_m1_attention_shared.py": "e39e3577c83fa5fcba6ee754e730227633c4928ad9dc771b25330d7b9152653a",
+          "probe_attention_precision_repair.py": "b677c86d552302a6ae7a5fa29e8e0136debf1304040fdb96f730d6d2daee4cc4",
+          "probe_attention_precision_oracle.py": "c5879c0daa921f08675aa8c6b410c8150cc69436c8b0853b95fb08fdb777eaed",
+          "probe_m1_attention_precision.py": "1140a0ab72a3019a2cd67283750efebd088224802d4f02c1592e8cce4e1b9ca0"
+        },
+        "witnesses": "/qualification/diagnostics/attention-precision-v1/witnesses/result.json",
+        "witnesses_sha256": "a2d029b914eed440cab753e86d3ee1334d000ed11cd776b49fe7c1c814a27903",
+        "alignment": "/qualification/diagnostics/attention-precision-v1/alignment/result.json",
+        "alignment_sha256": "2b37412688c0c21bddc50c259e0518ccfbc31763b00b868ef5b1733d1d504e44",
+        "oracle": "/qualification/diagnostics/attention-precision-v1/oracle/result.json",
+        "oracle_sha256": "4102db0174fb67ae78704bc5c537f1e48d538aad82466c10136929ea5854b364",
+        "contract": {
+          "query_key": "exact BF16 operands, FP32 dot, post-dot scale",
+          "probability_value": "FP32 softmax, high+residual 16-bit probability terms; exact storage widening",
+          "partials": "FP32 unnormalised split output and denominator; one final BF16 rounding",
+          "cache_format": "OCP E4M3/uint8 or BF16; FNUZ rejected",
+          "packed_gdn": "existing packed inner state layout; non-overlapping outer slots",
+          "native_sha256": "ee3478c1f28732b47e35076ee749aee28e1e69d8586069efc7714dfb6d6d9625",
+          "shared_sha256": "4ec21250a614e9c33d1bb26d57e2f4015457f57d35a712a55b43ebbd9bf92f4d"
+        }
+      },
+      "normalization_consistency": {
+        "qualification": "/qualification/diagnostics/norm-consistency-v2/audit.json",
+        "qualification_sha256": "98e323531c681fcf2242a575cb834b4084d43d7b8b3d4b2792e140e2fbd39d27",
+        "contract": {
+          "profile": "/qualification/diagnostics/norm-consistency-v2/contract.json",
+          "profile_sha256": "cef15a0dc015246129ff54fb4f297c85ced7bd0bc7c5fa9ae0a459a80924356d",
+          "hidden_norm": "M1 512-lane reduction for every admitted row count",
+          "gdn_norm": "M1 four-adjacent-components per lane; final BF16 boundary",
+          "norm_binary_sha256": "3398d352ea865686c6f4724fa1c26647d4ab93f79ebbe5fd956492f29d37afe5",
+          "gdn_source_sha256": "75d1cafebf59ce444508f49a4c19a3eee47442d6eb2c20a5efc8b0042f73218c"
+        }
+      },
+      "prefill_alignment": {
+        "qualification": "/qualification/diagnostics/prefill-alignment-v1/qualification.json",
+        "qualification_sha256": "692cea689c2dc2a8422ac35c1c447d1c0763f81389a245e107100511cebf2309",
+        "sources": {
+          "prefill_attention_alignment.py": "9342dd68eb180b9abaf2afb74419a19298eb846f561f84ec8c9515616c2cd8e4",
+          "prefill_gemm_alignment.py": "f3352144584eb9307888a5460c5c67e294f287d38abd741585f3b7f20f9793b4",
+          "prefill_alignment_runtime.py": "5ab7d95abdb5fa05e63d7f74b738cc01055d6cd0b268fa0666cb499d95363c60",
+          "prepared_prefill_scan.py": "96e2ababcba1bec21272caed31c716c6d81b216485be39961cfe7e053b3a6ea0",
+          "prefill_dynamic_conv.py": "df5afb93747bda97eb6ad367c8c7c93560e8a5f7b9e7b75e16e36962b23601a0",
+          "prefill_activation_tiles.py": "eed3dcde2790b2afade99f36bb67593aa740560e7954dcce6fc0fc203c544a5f",
+          "optimized_stock_norm.py": "6a84b3fd0fdc37adfb1ef598f61b77f2fac23bad884d91de1e5ec5e9943366d4",
+          "optimized_d7_performance.py": "06281ecd15cd3d5cd337961a63836a35004d1436ee03c7000e3e518bebe9f456",
+          "optimized_d7_worker.py": "e9e9948328d039ef38654d5d97e9a1c63d4ed94379ae308bfa52887c70f982b5",
+          "stock_gdn_norm_quant.py": "24bb94804e803f49a21e2a88ddcf30f060a6a133a42cb0d0b94af04bc6d6ac9e"
+        },
+        "normalization_admission_revision": {
+          "optimized_stock_norm.py": {
+            "parent_sha256": "68d045bb7e38ac0c65f744644f9b0bb661a368a574f781c50be47fdf5ecf823a",
+            "current_sha256": "6a84b3fd0fdc37adfb1ef598f61b77f2fac23bad884d91de1e5ec5e9943366d4"
+          },
+          "stock_gdn_norm_quant.py": {
+            "parent_sha256": "75d1cafebf59ce444508f49a4c19a3eee47442d6eb2c20a5efc8b0042f73218c",
+            "current_sha256": "24bb94804e803f49a21e2a88ddcf30f060a6a133a42cb0d0b94af04bc6d6ac9e"
+          }
+        },
+        "max_prefill_rows": 4096,
+        "arithmetic_reference": {
+          "parent_manifest_sha256": "3d4838efb6b910cbdb109de06d826a85c8e12c1c2d7f33969f8a9ebf5a5248f0",
+          "qualification_sha256": "692cea689c2dc2a8422ac35c1c447d1c0763f81389a245e107100511cebf2309",
+          "scope": "Same declared corrected arithmetic, qualified by exact operator/state and full-model samples. Reference hashes name the arithmetic baseline; current implementation hashes remain in builds, sources and the release manifest. Not a universal proof."
+        },
+        "prepared_scan": true,
+        "input_tiles": true,
+        "dynamic_conv": true,
+        "input_binary_sha256": "d8cc959724c8fbf29ce17b552b4190320ca4c3fe02f4c405d7767dc9bef67676",
+        "conv_native_sha256": "12c50fef85a1f31fc0e4508ae93605753eb39f82cb4aaa13a4c99d5b98fdef8e",
+        "attention": {
+          "build": "/qualification/diagnostics/prefill-alignment-v1/attention",
+          "build_sha256": "261be6002cd21629dc9b5f20e5ba6d449a81bcc5fced4ec6b31c9fe60c2f6711"
+        },
+        "projection": {
+          "build": "/qualification/diagnostics/prefill-alignment-v1/projection",
+          "build_sha256": "a9a6c68f6cc238a0f71c117cffe49dccd77d848802006dd969984a1b1f47f9d6"
+        },
+        "contract": {
+          "attention": "same per-query TILE16, M1 split boundaries and FP32 merge order as decode",
+          "output_projections": "four contiguous 128-coefficient-aligned K ranges; ordered FP32 merge then BF16",
+          "final_normalization": "qualified M1 residual normalization for prefill and decode",
+          "attention_binary_sha256": "0b3c3d15141fef544a6e3629820ef2d834ade7c0491ebdffcfa5b6de5c01ba1c",
+          "projection_binary_sha256": "35a81d707a2512cfc69b3f52fcc2f841d9cf089e2c001b9cc8fbc7067b7563a2",
+          "snapshot_compatibility": "previous prefill states must be rebuilt; token histories remain valid"
+        }
+      }
+    },
+    "rocr_poll_backoff": {
+      "schema": "qwen-rocr-poll-backoff-v1",
+      "base_source_repository": "https://github.com/ROCm/rocm-systems",
+      "base_source_commit": "2b22ab0195cc1461cd9abf3b969e9dd7c10af350",
+      "base_source_tree": "28542580ed0e1104bfc1795cc7f1a6af03eeca52",
+      "upstream_fix_commit": "46558b7af4dc79b8b8014619c1afdb82db079a9f",
+      "backport_adaptation": "Preserve original init_age bookkeeping; insert only the upstream polling-backoff additions.",
+      "source_patch_sha256": "006d647e34ca098e1f72c61e1ec4174c22dad2fe4d2fdc4659443a7b42fc1e26",
+      "original_library_sha256": "15f8c717f4ebf0d00e64b95090466f35fcda78e0a4728fac010af55e91da3395",
+      "library_sha256": "38ec92308ff664afec6b7e58299c2b487c5dd849f957633b26fd959cb631bbda",
+      "library_path": "/opt/rocm/core-7.14/lib/libhsa-runtime64.so.1.21.0",
+      "compiler": "AMD clang 23.0.0git, 46fcb339fb61119b337f973c7ca9e710a319fdd0+PATCHED:440716f8b87be9d8e20ed910e10e5b6d14d57cf6",
+      "source_build_id": "1.21.0-qwen-poll-backoff-2b22ab01-46558b7a",
+      "build_image_id": "4adbeb66552ed76b329734ee5e830d79ed22961662b886e5029c9920d1bdb7cf",
+      "poll_floor_us": 20,
+      "mixed_poll_ceiling_us": 200,
+      "poll_only_ceiling_us": 2000,
+      "exported_symbols_unchanged": 276,
+      "snapshot_data_compatible": true,
+      "scope": "CPU asynchronous-event wait scheduling only. No model, kernel, quantizer, or snapshot-layout change."
+    },
+    "draft_sampling": {
+      "installer": "patch_dflash_sampling_rng.py",
+      "upstream_pr": "https://github.com/vllm-project/vllm/pull/54282",
+      "upstream_commit": "fe755c88995ad468882517b6c4bdd60138d46a3a",
+      "contract": "independent proposal and residual Gumbel streams using a 1<<30 proposal position salt; unchanged greedy sampling, KV computation and snapshot layout"
+    },
+    "gdn_prefill_correction": {
+      "implementation": "gdn_bounded_recurrence_extreme_decay_v1",
+      "decay_span_threshold": 128,
+      "source_sha256": "174152c14314ab28e5f6ab7cb400b7d04f9a6d71df7534d4d4ad5b0fc46a1695",
+      "binary_sha256": "8b04f207868a4e800f5865e248a0f18396c1ec75dfb1fbd3ed696db97d28243a",
+      "installer": "patch_gdn_extreme_decay.py",
+      "source_preimage_sha256": "f6675ecfcc0bba7c8f2b77db91438e6f6888a251d7140b443d51f3c21aa2dbe6",
+      "host_gpu_synchronization": false
+    },
+    "chat_storage": {
+      "format": "qwen-chat-cache-v1",
+      "tier": "qwen_chat_fs",
+      "modules": {
+        "radiance_cache.py": "efe9c4c2dd62bf065f08eb276c6d19ce215b9f069b38b4ee7fd690c6ad9e2313",
+        "radiance_memory.py": "d0a9bf9f6be58b1b6ca0df38897d190d84b70d2a35eb4d8e25549cd170cdef03",
+        "radiance_cache_telemetry.py": "a2894a6fb9d14ff8ec8cff1f0c0d99c382e2eabcbf6ba20dbaff400cfc1bca30",
+        "radiance_request_timeline.py": "404fe86905e3191e1a7edca6bc8410b30218a597f2a8b6df1e3f6c243e18306f",
+        "radiance_prefix_lineage.py": "f97f2e0a84ea408287612b636a5e9f9d79594bf2596930e2778cccac7eed5755",
+        "radiance_prefix_runtime.py": "b8fa4aa4eb77606e8f3e10b11d7a96edffb5e36cb16e7e4d4c4a3fb6968c5936",
+        "radiance_token_continuation.py": "bad40f796ece837ca59ff1502e70696f4c6a78a4c7074255e5706ad4cba633bf",
+        "radiance_token_continuation_runtime.py": "7a847b830b4efc519c307b16f9b2f513b3fd20f2c604e10b797016433392078d",
+        "radiance_pinned_memory.py": "2cae967d6fbd835faacf4047e582d9f98f8417b6aa72834d14426d1451eea334",
+        "radiance_kfd_trace.py": "1e9d6e145f4226dd8dd7d2195d2c95f4b2b45260fdf01adecf8cfbaf0bed82f2",
+        "radiance_chat_tier.py": "b5374b9e3f5ce1b7e272607946561d37f177fd8d4d4d53b2523fd032815231a0",
+        "radiance_fair_scheduler.py": "3e51431c60ad71ff871391fcf0689e9cd067a5f52b3c6f171892164ad71e1064",
+        "patch_chat_snapshot.py": "789b4010f125f691fc94fb63fdd8b8d9e8704e8cbf996059d1990569ed6a01e9"
+      }
+    },
+    "response_end_reuse": {
+      "schema": "urn:coherence:response-end:v1",
+      "scope": "synchronous V2 DFlash; token-only TP1; full/sliding attention and aligned Mamba",
+      "contract": "Reuse only the exact processed visible prefix. Pin immutable attention tails; copy accepted GDN/conv state to a canonical endpoint. Exclude an emitted-but-unprocessed token and decline an overwritten early-stop state. Persist domain-separated endpoint keys with complete-prefix dependencies; retain the prior disk head until verification. Retain at most one earlier reused complete endpoint for a changed response tail, bounded to cache-group count plus two exclusive pool pages; verify its complete prefix and release optional pins before admission or under pressure. Unchanged physical layout, quantization and numerical kernels."
+    },
+    "memory_report": {
+      "schema": "urn:qwen-r9700:radiance-memory:v1",
+      "interval_seconds": 1,
+      "directory": "/dev/shm/qwen-radiance-memory-v1",
+      "worker_preimage_sha256": "5e8faf3e00649289c81c2917dd4557a80b0b351c33295d8e0c4b204a304e6552",
+      "contract": "one shared CPU counter sampler; bounded startup/on-request storage inventory; no GPU work, tensor values, synchronization, cache clearing, or peak resets",
+      "allocation_map": {
+        "schema": "urn:qwen-r9700:radiance-allocation-map:v1",
+        "request_interval_seconds": 10,
+        "contract": "on-request allocator snapshot with include_traces=False; numeric segment/block sizes; best-effort fixed-root storage owners; no addresses, trace history or tensor values; separate private/default/unknown pools; bounded analysis and overwritten tmpfs output"
+      },
+      "compatible_runtime_abis": []
+    },
+    "buffered_tool_usage": {
+      "installer": "patch_chat_snapshot.py",
+      "serving_preimage_sha256": "a2440b6b76ad87de86bcf6fc7061ad5d02ab67c1c3c89ca7de3eeb29aa12aa2f",
+      "contract": "continuous per-choice usage during parser buffering; preserve raw-token privacy"
+    },
+    "fair_scheduler": {
+      "class": "qwen_radiance_fair_scheduler.FairScheduler",
+      "policy": "uninterrupted responses; least-recently-served waiting chat at completion; handover overlaps client-side tool execution; reserve selected response through cache admission until completion or cancellation; swaps alone do not count as service; 2-second grace for completed tool calls; 30-second queue-age override at next boundary; equal priorities preserve this policy; higher priority 1 reserves the whole answer; higher priority 2 parks a response at the next safe synchronous step",
+      "maximum_cached_chats": 2,
+      "pinned_host_page_policy": "MADV_NOHUGEPAGE on complete anonymous backing mappings after pinned allocation and before DMA; prevent khugepaged HSA queue invalidation; retain allocator ownership and existing snapshot data ABI",
+      "runner_state_slots": 2,
+      "maximum_dispatched_sequences": 1,
+      "answer_priority": {
+        "levels": [
+          0,
+          1,
+          2
+        ],
+        "default": 0,
+        "lease_seconds": 60,
+        "heartbeat_seconds": 10,
+        "release": "Pi agent_settled, shutdown, session switch or lease expiry",
+        "control": "bounded HTTP request and engine utility IPC; no inference or prompt changes",
+        "state": "park without vLLM preemption; retain V2 request slot and bank allocator"
+      },
+      "tool_handover": {
+        "grace_seconds": 2,
+        "maximum_deferral_seconds": 30,
+        "outcome_acknowledgement_timeout_seconds": 0.25,
+        "contract": "parser outcome through local engine IPC; no text; no blocking of client stream",
+        "engine_core_preimage_sha256": "f4b1e07b6d91fac1549bc74a5c804e5a88793d663b5dc045c9e455db6550f5ad"
+      },
+      "handover": "flush pending stores; discard a superseded same-chat generation in place; otherwise swap packed GPU state; retain V2 request state",
+      "residency_telemetry": "content-free chat and generation hashes, useful and allocated pinned bytes, and separate allocation and transfer timings",
+      "request_phase_telemetry": {
+        "schema": "urn:qwen-r9700:request-phases:v2",
+        "counter_interval_seconds": 0.5,
+        "transitions": "immediate tmpfs publication; shared inotify/SSH feed; local file notifications",
+        "retention": "last numeric response timings plus cumulative generation-round and draft/accepted counters per generation; at most 16 generations",
+        "contract": "no token IDs, text, tensors, GPU synchronization, or extra model requests; round duration is content-free wall time between consecutive generation updates for one request"
+      },
+      "first_output_timeline": {
+        "schema": "urn:coherence:cache-job-timings:v1",
+        "module": "radiance_request_timeline.py",
+        "boundaries": "HTTP arrival and body receipt; template/tokenization; input processing and engine submission; scheduler admission/queue/handover/cache/prefill; first worker execute/sample; first engine output; first serialized semantic content; first HTTP body and request termination",
+        "identity": "hashed HTTP/external/internal request bridges; per-process trace and boot clock identity",
+        "attribution": "clipped interval unions; explicit unattributed time and incomplete captures",
+        "overhead": "bounded asynchronous numeric records; no new GPU synchronization or model requests"
+      }
+    },
+    "prefix_lineage": {
+      "schema": "urn:coherence:prefix-lineage:v1",
+      "modules": [
+        "radiance_prefix_lineage.py",
+        "radiance_prefix_runtime.py"
+      ],
+      "scope": "Pinned token-only Qwen chat renderer and synchronous TP1 request path",
+      "comparisons": [
+        "raw_to_reencoded",
+        "output_to_message",
+        "template_normalization",
+        "prompt_prefix",
+        "input_processor"
+      ],
+      "retention": "Last completed response per exact cache salt; 8 chats; 32 MiB bounded process RAM",
+      "privacy": "No text, token IDs or content fingerprints emitted; only comparison results and counts",
+      "unsupported": "Explicit unavailable status; no cache or model behavior changes"
+    },
+    "token_continuation": {
+      "schema": "urn:coherence:generated-token-continuation:v1",
+      "modules": [
+        "radiance_token_continuation.py",
+        "radiance_token_continuation_runtime.py"
+      ],
+      "contract": "Unchanged chat turns preserve original generated token IDs; not bit-equivalent to full-history text re-encoding.",
+      "gate": "Exact history/configuration identity and authenticated tokenizer/template; tool arguments may differ only in strict JSON serialization. Exact generated-prefix replay additionally binds the completed assistant's structured fields to its raw output and verifies the journaled canonical-prefix fingerprint against the actual current render, including context-dependent template changes. Tokenize only the verified new suffix at the pinned special-token boundary. Normal processed-state validation remains authoritative.",
+      "fallback": "Changed or unsupported inputs use full-history rendering/tokenization; older journals without the canonical-prefix witness retain the strict rendered-text equality path. Missing, malformed or ambiguous tool/output correspondence never authorizes raw-prefix replay.",
+      "retention": "Latest private journal per cache salt; at most 8 chats and 32 MiB; 253792 IDs per chat; atomic 0600 files in a 0700 directory.",
+      "root": "/cache/token-continuation/<snapshot-data-abi>",
+      "unsupported": "Canonical rendering on edits, cancellation, concurrency, missing or corrupt journal, unsupported metadata or context limit.",
+      "processed_state": "Journal records emitted IDs, not an invented processed-token count; existing KV/GDN/conv/drafter endpoint checks decide reusable state.",
+      "privacy": "Raw IDs stay in private journal; telemetry emits fixed reasons and counts only."
+    },
+    "extended_context": {
+      "max_model_len": 327952,
+      "kv_cache_memory_bytes": 12447383552,
+      "draft_rotary_rows": 327960,
+      "original_draft_config_sha256": "5b5668a00b26aaebd88c7e3d961f7d1cdef025867fee158dfccb84f29fd8caec",
+      "rotary_policy": "native frequencies with an extended FP8 draft position table"
+    }
+  },
+  "serving": {
+    "language_model_only": true,
+    "max_model_len": 327952,
+    "max_num_seqs": 2,
+    "max_num_batched_tokens": 4096,
+    "kv_cache_memory_bytes": 12447383552,
+    "kv_cache_dtype": "fp8",
+    "attention_backend": "R4D",
+    "mamba_cache_mode": "align",
+    "speculative_method": "dflash",
+    "speculative_depth": 7,
+    "draft_sampling": "probabilistic",
+    "python_hash_seed": 0,
+    "cudagraph_capture_sizes": [
+      1,
+      2,
+      4,
+      8
+    ],
+    "effective_chat_template_sha256": "6e1439c913ad7df4a966493ad70de7e7fc5a548d41bbe417c1571f766603629b",
+    "cudagraph_mode": "FULL_AND_PIECEWISE",
+    "target_verify_head": true,
+    "draft_rerank": 80,
+    "r4d_attention_fp8": 0
+  },
+  "storage": {
+    "connector": "OffloadingConnector",
+    "spec": "TieringOffloadingSpec",
+    "cpu_primary_bytes": 19327352832,
+    "restore_transaction": "single-allocation-single-load-single-publication",
+    "sliding_lookup": "newest-unresolved-suffix-barrier",
+    "recurrent_publication": "immutable-full-attention-write-once; 8192-token-interval settled-tail journal",
+    "recurrent_publication_contract": "complete-window-plus-eagle-page; retain-three-prior-aligned-mamba-states-until-offload; buffer-at-most-15-changing-blocks-in-RAM",
+    "successor_lookup_publication_barrier": "wait-for-prior-finished-request-removal",
+    "withheld_recurrent_index_policy": "pending-until-authoritative-finished-request",
+    "secondary_tier": "qwen_chat_fs",
+    "load_failure_policy": "fail",
+    "content_hashes_cross_restart": true,
+    "writes": "temporary-file-plus-atomic-rename",
+    "data_abi": "c950b8bd7955820b387d91f7d66d10749ce53dec3af78c5dc4c4b8fe751fda1d",
+    "data_contract": {
+      "schema": "qwen-radiance-release-data-v1",
+      "image_digest": "sha256:83a9dc02a8f8e75aabe81366d36ebaa2e35fcbe181cacf8e8e0a4cef4ebccbcc",
+      "kernel_environment": {
+        "RADIANCE_MXFP4": "1",
+        "RADIANCE_MXFP4_W4A8": "1",
+        "RADIANCE_MXFP4_W4A8_MIN_M": "0",
+        "RADIANCE_MXFP4_DECODE_MAX_M": "64",
+        "RADIANCE_MXFP4_TN4_MIN_M": "2048",
+        "RADIANCE_MXFP4_WPERM": "1",
+        "RADIANCE_MXFP4_DECODE_NT": "1",
+        "RADIANCE_MXFP4_A_TILED_MIN_M": "0",
+        "RADIANCE_GDN_NORM_QUANT": "0",
+        "RADIANCE_NORMQUANT_FUSION": "0",
+        "RADIANCE_FP8_STREAM": "0",
+        "RADIANCE_FAST_DRAFT": "1",
+        "RADIANCE_DRAFT_RERANK": "80",
+        "RADIANCE_VERIFY_HEAD": "1",
+        "RADIANCE_VERIFY_HEAD_MAX_M": "32",
+        "RADIANCE_DYNAMIC_WIDTH": "0",
+        "VLLM_USE_V2_MODEL_RUNNER": "1",
+        "QWEN_STOCK_GDN_LAZY": "0",
+        "RADIANCE_MXFP4_HOIST_QUANT": "1",
+        "RADIANCE_MXFP4_TRACED_QUANT": "0",
+        "RADIANCE_MXFP4_PUREQUANT": "0",
+        "RADIANCE_GDN_LAZY": "0",
+        "TORCHINDUCTOR_EMULATE_PRECISION_CASTS": "1",
+        "RADIANCE_VERIFY_HEAD_GLOBAL_TOPK": "512"
+      },
+      "target": {
+        "repository": "just1moremodel/Qwen3.8-27B-Uncensored-MXFP4-awq",
+        "revision": "d706d7c2694813248d3ee73b268435ab2bbc7d45",
+        "source_weights_sha256": "3305a30e8a12ac766c386c29e4f294d3459cb68308609eee5676f86fd1065eae",
+        "deployed_shards": {
+          "model-00001-of-00004.safetensors": "54d83c1d36631de231876217a8e0c2483eccee8746369a482b79442bdfc5d958",
+          "model-00002-of-00004.safetensors": "094b67e8e149392b6f9d3b81d97620824c365b0a1235bf9bdcbd7af3d199df5c",
+          "model-00003-of-00004.safetensors": "e957545e9f4a100ba8a20a8cf459da9cffaff112c6a49c64e101c7870b79a21c",
+          "model-00004-of-00004.safetensors": "952cf4337f984ddefc8abf474f47de5f06c56eba6eb37aa196ee916ececbf2bf",
+          "model.safetensors.index.json": "a3f4a5f8e00c860b2d133b6b84b02a07263b4b58422599c620ef270539e2a540"
+        },
+        "config_sha256": "a85ace9fc8676e2cf043406df6cc3fa06d2d1b7cd57308c72c9e3cb879ee1100",
+        "tokenizer_sha256": "0997f410c57a1f4e53b09e4be8f4a172d90edd9564368fb0847030937229b9f3",
+        "chat_template_sha256": "c3cf9e34abf4f9e36c2d72165aa9c132d3e2a725b6c2586aaa3a8af9d7a81041"
+      },
+      "drafter": {
+        "repository": "tcclaviger/Qwen3.8-27B-DFlash2-FP8",
+        "revision": "ee0cb26a8279b7910cc28d82a8a3e15e4728d56f",
+        "weights_sha256": "7dbb99a8d0120f502e66b256aa7c0866d933ceeee4a02463d9db591811e8404e",
+        "config_sha256": "5b5668a00b26aaebd88c7e3d961f7d1cdef025867fee158dfccb84f29fd8caec"
+      },
+      "serving": {
+        "language_model_only": true,
+        "max_model_len": 327952,
+        "max_num_seqs": 2,
+        "max_num_batched_tokens": 4096,
+        "kv_cache_memory_bytes": 12447383552,
+        "kv_cache_dtype": "fp8",
+        "attention_backend": "R4D",
+        "mamba_cache_mode": "align",
+        "speculative_method": "dflash",
+        "speculative_depth": 7,
+        "draft_sampling": "probabilistic",
+        "python_hash_seed": 0,
+        "cudagraph_capture_sizes": [
+          1,
+          2,
+          4,
+          8
+        ],
+        "effective_chat_template_sha256": "6e1439c913ad7df4a966493ad70de7e7fc5a548d41bbe417c1571f766603629b",
+        "cudagraph_mode": "FULL_AND_PIECEWISE",
+        "target_verify_head": true,
+        "draft_rerank": 80,
+        "r4d_attention_fp8": 0
+      },
+      "layout": "qwen-chat-cache-v1; complete-window-plus-eagle-page; retained-mamba-pages=3",
+      "prefill_math": {
+        "implementation": "gdn_bounded_recurrence_extreme_decay_v1",
+        "decay_span_threshold": 128,
+        "source_sha256": "174152c14314ab28e5f6ab7cb400b7d04f9a6d71df7534d4d4ad5b0fc46a1695",
+        "binary_sha256": "8b04f207868a4e800f5865e248a0f18396c1ec75dfb1fbd3ed696db97d28243a"
+      },
+      "extended_context": {
+        "max_model_len": 327952,
+        "kv_cache_memory_bytes": 12447383552,
+        "draft_rotary_rows": 327960,
+        "original_draft_config_sha256": "5b5668a00b26aaebd88c7e3d961f7d1cdef025867fee158dfccb84f29fd8caec",
+        "rotary_policy": "native frequencies with an extended FP8 draft position table"
+      },
+      "optimized_arithmetic": {
+        "repair_sha256": "64295d52dafeb4e9231157c925e329c78f07303cf67efc2cc7724d034b23c042",
+        "performance_sha256": "6372548a7be4359774a6693a232c0d3359761a1d2b922df079dc71a098b2a9b4",
+        "precision_casts": "preserve eager BF16 rounding during compilation",
+        "state_layout": "existing-nine-slot",
+        "target_head": "full BF16 with qualified M4-pair dispatch",
+        "m1_arithmetic": {
+          "gdn_softplus": "FP32 log1p(exp(x)); same M1/M8/prefill recurrence",
+          "mxfp4_fold": "exact E4M3 exponent differences -6..8; wider spans per-block",
+          "sources": {
+            "mxfp4_fold_precision.py": "842e367491460b343aa834094ac417c3ed2f083be82f01714df2ec3d06c0418d",
+            "patch_gdn_stable_softplus.py": "2fa5c75d4ea177d83295aafcc4801308f5bd53bdd3e4ec25c58368188034e94b",
+            "stock_gdn_scan_kernel.py": "be8533624e435fe138237b06cecd12848773e88bf0b36e48a921a032111d887b"
+          },
+          "gemm_binary": "d8cc959724c8fbf29ce17b552b4190320ca4c3fe02f4c405d7767dc9bef67676"
+        },
+        "attention_precision": {
+          "query_key": "exact BF16 operands, FP32 dot, post-dot scale",
+          "probability_value": "FP32 softmax, high+residual 16-bit probability terms; exact storage widening",
+          "partials": "FP32 unnormalised split output and denominator; one final BF16 rounding",
+          "cache_format": "OCP E4M3/uint8 or BF16; FNUZ rejected",
+          "packed_gdn": "existing packed inner state layout; non-overlapping outer slots",
+          "native_sha256": "ee3478c1f28732b47e35076ee749aee28e1e69d8586069efc7714dfb6d6d9625",
+          "shared_sha256": "4ec21250a614e9c33d1bb26d57e2f4015457f57d35a712a55b43ebbd9bf92f4d"
+        },
+        "normalization_consistency": {
+          "profile": "/qualification/diagnostics/norm-consistency-v2/contract.json",
+          "profile_sha256": "cef15a0dc015246129ff54fb4f297c85ced7bd0bc7c5fa9ae0a459a80924356d",
+          "hidden_norm": "M1 512-lane reduction for every admitted row count",
+          "gdn_norm": "M1 four-adjacent-components per lane; final BF16 boundary",
+          "norm_binary_sha256": "3398d352ea865686c6f4724fa1c26647d4ab93f79ebbe5fd956492f29d37afe5",
+          "gdn_source_sha256": "75d1cafebf59ce444508f49a4c19a3eee47442d6eb2c20a5efc8b0042f73218c"
+        },
+        "prefill_alignment": {
+          "attention": "same per-query TILE16, M1 split boundaries and FP32 merge order as decode",
+          "output_projections": "four contiguous 128-coefficient-aligned K ranges; ordered FP32 merge then BF16",
+          "final_normalization": "qualified M1 residual normalization for prefill and decode",
+          "attention_binary_sha256": "0b3c3d15141fef544a6e3629820ef2d834ade7c0491ebdffcfa5b6de5c01ba1c",
+          "projection_binary_sha256": "35a81d707a2512cfc69b3f52fcc2f841d9cf089e2c001b9cc8fbc7067b7563a2",
+          "snapshot_compatibility": "previous prefill states must be rebuilt; token histories remain valid"
+        }
+      }
+    },
+    "previous_data_abi": "321ef7a33cabc401982dc6e9b7817769ef061c63229de35421743bdaef43812e",
+    "migration": "reuse compatible data across runtime commits; retire inactive incompatible chat snapshots; rebuild resumed chats after numerical or layout changes",
+    "chat_snapshots": {
+      "isolation": "session identity and compaction generation cache_salt",
+      "compression": "lossless Zstd level 1; raw fallback; SHA256 verification",
+      "retention": "current context only; previous compatible head only during verified replacement; retire incompatible data-ABI copies under engine lifetime locks",
+      "failed_publication": "retain previous head; collect abandoned writes; persist failure metadata",
+      "garbage_collection": "durable intent; retry failed deletion; recover on engine startup",
+      "compaction": "force old-generation tail flush before commit; activate successor; retain prior complete generation until successor publication",
+      "tail_journal": "at most 15 changing blocks per chat in system RAM; 8192-token automatic flush; 6-GiB/5-chat bound",
+      "forced_tail_flush": "context shrink or immutable-prefix replacement, RAM eviction, clean backend shutdown, compaction, and explicit request",
+      "stale_generation": "retain isolated cache salt; bypass durable tier without reactivation or engine failure",
+      "publication_transaction": "previous disk head remains authoritative through tail write and full-head verification",
+      "write_accounting": "persistent per-chat lower-bound counters plus backing-drive SMART telemetry",
+      "legacy": "unlabelled requests bypass the durable snapshot tier"
+    }
+  }
+}

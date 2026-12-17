@@ -2,13 +2,17 @@
 // Isolated Pi sessions only. No tools execute and no existing transcript/backend
 // is modified. Warm a real provider prompt, compact it, reopen it, and verify a
 // normal continuation can recover facts that existed only in the removed prefix.
+import { execFileSync } from "node:child_process";
 import { lstat, mkdtemp, mkdir, readFile, readdir, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import assert from "node:assert/strict";
-import { MODEL, CONTRACT, readCompletion, postJson } from "../../integrations/pi/qwen-radiance-compaction.mjs";
 
 const repository = resolve(import.meta.dirname, "../..");
+const client = execFileSync(join(repository, "scripts/pi-client-source-root"), { encoding: "utf8" }).replace(/\n$/, "");
+const integration = join(client, "integrations/pi");
+const { MODEL, CONTRACT, readCompletion, postJson } =
+  await import(pathToFileURL(join(integration, "qwen-radiance-compaction.mjs")));
 const args = Object.fromEntries(process.argv.slice(2).reduce((out, word, i, words) => i % 2 ? out : [...out, [word.slice(2), words[i + 1]]], []));
 const baseUrl = args["base-url"] ?? "http://127.0.0.1:18124/v1";
 const requested = Number(args["context-tokens"] ?? 6000);
@@ -64,9 +68,9 @@ async function openSession(manager) {
   const loader = new DefaultResourceLoader({ cwd: outputDir, agentDir, settingsManager,
     noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true,
     additionalExtensionPaths: [
-      ...(args.extensions === "launcher" ? [join(repository, "integrations/pi/qwen-progress.mjs"),
-        join(repository, "integrations/pi/qwen-tool-output-condense.mjs"), "/home/lewis/Dev/pi-search-tools/web-search/index.ts"] : []),
-      join(repository, "integrations/pi/qwen-radiance-compaction.ts"),
+      ...(args.extensions === "launcher" ? [join(integration, "qwen-progress.mjs"),
+        join(integration, "qwen-tool-output-condense.mjs"), "/home/lewis/Dev/pi-search-tools/web-search/index.ts"] : []),
+      join(integration, "qwen-radiance-compaction.ts"),
     ] });
   await loader.reload();
   const errors = loader.getExtensions().errors;

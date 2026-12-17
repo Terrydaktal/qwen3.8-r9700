@@ -41,7 +41,7 @@ def worker_and_runner(monkeypatch):
         sys.modules, "speed_candidate_worker", SimpleNamespace(SpeedCandidateWorker=ParentWorker)
     )
     source = (
-        Path(__file__).resolve().parents[1] / "experiments/radiance-public/extended_context_worker.py"
+        Path(__file__).resolve().parents[1] / "runtime/radiance/extended_context_worker.py"
     )
     worker = runpy.run_path(str(source))["ExtendedContextWorker"]()
     worker.vllm_config = SimpleNamespace(model_config=model_config, speculative_config=draft)

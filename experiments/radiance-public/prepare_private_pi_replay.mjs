@@ -33,7 +33,7 @@ const settings = sdk.SettingsManager.create(cwd, agentDir);
 const loader = new sdk.DefaultResourceLoader({
   cwd, agentDir, settingsManager: settings, noContextFiles: true, noExtensions: true,
   noThemes: true, noPromptTemplates: true,
-  appendSystemPrompt: [path.join(source, "integrations/pi/qwen-radiance-operating-prompt.md")],
+  appendSystemPrompt: [path.join(source, "integrations/pi/prompts/qwen-radiance-operating-prompt.md")],
   additionalExtensionPaths: [
     path.join(source, "integrations/pi/qwen-tool-output-condense.mjs"),
     path.join(source, "integrations/pi/qwen-tool-turn-rehydrate.mjs"),

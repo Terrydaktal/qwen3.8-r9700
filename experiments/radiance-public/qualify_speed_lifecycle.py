@@ -15,6 +15,7 @@ import json
 import logging
 import time
 from pathlib import Path
+from uuid import uuid4
 
 MODEL = "qwen3.8-27b-uncensored-mxfp4-public-snapshot-candidate"
 logger = logging.getLogger(__name__)
@@ -184,6 +185,8 @@ class Suite:
     def body(self, chat, prompt, count):
         from radiance_cache import cache_salt
 
+        lease = self.controls.get(chat["id"], {})
+        owner = {"qwen_answer": lease["answer"]} if lease.get("active") else {}
         return {
             "model": MODEL,
             "prompt": prompt,
@@ -195,6 +198,8 @@ class Suite:
             "kv_transfer_params": {
                 "qwen_chat": chat,
                 "qwen_snapshot_abi": self.args.abi,
+                "qwen_request_nonce": uuid4().hex,
+                **owner,
             },
         }
 
@@ -258,8 +263,8 @@ class Suite:
             chat["id"],
             {
                 "chat_id": chat["id"],
-                "client": digest([self.args.run_id, "client"])[:32],
-                "answer": digest([chat["id"], "answer"])[:32],
+                "client": uuid4().hex,
+                "answer": uuid4().hex,
                 "sequence": 0,
             },
         )

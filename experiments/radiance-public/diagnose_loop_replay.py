@@ -493,7 +493,7 @@ print(json.dumps({'flushed':out}))
                     "podman", "run", "--rm", "--pull=never", "--network=none",
                     "--privileged", "--device", "/dev/kfd", "--device", "/dev/dri",
                     "--group-add", "keep-groups", "-v", f"{root}:/benchmark:rw",
-                    "-v", "/home/lewis/models-radiance:/models:ro",
+                    "-v", "/mnt/ai-nvme/llm/qwen/models:/models:ro",
                     "--entrypoint", "/opt/vllm/bin/python", manifest["image"],
                     "/benchmark/probe_mxfp4_numerics.py", "--root", "/benchmark",
                 ], stdout=log, stderr=subprocess.STDOUT, timeout=600)
@@ -542,7 +542,7 @@ print(json.dumps({'flushed':out}))
                     "podman", "run", "--rm", "--pull=never", "--network=none",
                     "--privileged", "--device", "/dev/kfd", "--device", "/dev/dri",
                     "--group-add", "keep-groups", "-v", f"{root}:/benchmark:rw",
-                    "-v", "/home/lewis/models-radiance:/models:ro",
+                    "-v", "/mnt/ai-nvme/llm/qwen/models:/models:ro",
                     "--entrypoint", "/opt/vllm/bin/python", manifest["image"],
                     "/benchmark/probe_norm_rope_numerics.py", "--root", "/benchmark",
                 ], stdout=log, stderr=subprocess.STDOUT, timeout=300)

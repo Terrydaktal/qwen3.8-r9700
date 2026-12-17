@@ -3,16 +3,21 @@
 // only publishes hash-bound receipts after reconstructing Pi's original request.
 // The endpoint allowlist prohibits GPU generation; /tokenize is CPU-only.
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { readFile, lstat } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { compactFromPayload, compactionReceiptKey, compactionRetryIdentities, validateSummary,
-  writeReceipt, CONTRACT, MODEL, fileOperations } from "../../integrations/pi/qwen-radiance-compaction.mjs";
-import condense from "../../integrations/pi/qwen-tool-output-condense.mjs";
 
 const args = Object.fromEntries(process.argv.slice(2).reduce((out, word, i, words) => i % 2 ? out : [...out, [word.slice(2), words[i + 1]]], []));
 assert.ok(args.artifact, "--artifact is required");
+const repository = resolve(import.meta.dirname, "../..");
+const client = execFileSync(join(repository, "scripts/pi-client-source-root"), { encoding: "utf8" }).replace(/\n$/, "");
+const integration = join(client, "integrations/pi");
+const { compactFromPayload, compactionReceiptKey, compactionRetryIdentities, validateSummary,
+  writeReceipt, CONTRACT, MODEL, fileOperations } =
+  await import(pathToFileURL(join(integration, "qwen-radiance-compaction.mjs")));
+const { default: condense } = await import(pathToFileURL(join(integration, "qwen-tool-output-condense.mjs")));
 const artifactPath = resolve(args.artifact);
 assert.match(basename(artifactPath), /^[a-f0-9]{64}\.failed\.json$/);
 const receiptDirectory = dirname(artifactPath);
@@ -50,10 +55,9 @@ const piRoot = args["pi-root"] ?? "/home/lewis/.local/share/qwen-r9700/pi/0.84.2
 const coding = await import(pathToFileURL(`${piRoot}/node_modules/@earendil-works/pi-coding-agent/dist/index.js`));
 const { prepareCompaction } = await import(pathToFileURL(`${piRoot}/node_modules/@earendil-works/pi-coding-agent/dist/core/compaction/compaction.js`));
 const { streamSimpleOpenAICompletions } = await import(pathToFileURL(`${piRoot}/node_modules/@earendil-works/pi-ai/dist/compat.js`));
-const repository = resolve(import.meta.dirname, "../..");
 const settings = coding.SettingsManager.inMemory(JSON.parse(await readFile(join(agentDir, "settings.json"), "utf8")));
 const loader = new coding.DefaultResourceLoader({ cwd, agentDir, settingsManager: settings, noExtensions: true,
-  additionalExtensionPaths: ["qwen-progress.mjs", "qwen-tool-output-condense.mjs", "qwen-radiance-compaction.ts"].map((name) => join(repository, "integrations/pi", name))
+  additionalExtensionPaths: ["qwen-progress.mjs", "qwen-tool-output-condense.mjs", "qwen-radiance-compaction.ts"].map((name) => join(integration, name))
     .concat("/home/lewis/Dev/pi-search-tools/web-search/index.ts") });
 await loader.reload();
 assert.equal(loader.getExtensions().errors.length, 0, "extension loading failed");
@@ -72,7 +76,7 @@ const startupSystem = session.systemPrompt;
 let guidanceHook;
 condense({ on: (name, handler) => { if (name === "before_agent_start") guidanceHook = handler; } });
 const guidedSystem = guidanceHook({ systemPrompt: startupSystem }, { model })?.systemPrompt ?? startupSystem;
-const policy = await readFile(join(repository, "integrations/pi/qwen-loss-sensitive-compact-prompt.md"), "utf8");
+const policy = await readFile(join(integration, "prompts/qwen-loss-sensitive-compact-prompt.md"), "utf8");
 const preparation = prepareCompaction(branch, settings.getCompactionSettings());
 assert.ok(preparation);
 async function capture(systemPrompt, sourceBranch) {

@@ -210,6 +210,74 @@ def test_codec_is_lossless_and_detects_damage(data):
         cache.decode_block(bytes(corrupt), len(data))
 
 
+def test_pooled_encoder_publishes_legacy_frames_and_reuses_storage(tmp_path):
+    from zstandard._cffi import ffi
+
+    current = store(tmp_path)
+    raw = os.urandom(cache._MIN_POOLED_BLOCK)
+    compressed = raw[:len(raw) // 2] + bytes(len(raw) // 2)
+    address = None
+    for key, data, magic in ((FIRST, compressed, cache.COMPRESSED),
+                             (SECOND, raw, cache.RAW),
+                             (THIRD, compressed, cache.COMPRESSED)):
+        assert current.write(key, memoryview(bytearray(data)))
+        stored = current.path(key).read_bytes()
+        assert stored == cache.encode_block(data)
+        assert cache.HEADER.unpack_from(stored) == (magic, len(data), hashlib.sha256(data).digest())
+        if magic == cache.COMPRESSED:
+            frame = zstandard.get_frame_parameters(stored[cache.HEADER.size:])
+            assert frame.has_checksum and frame.content_size == len(data)
+        assert current.read(key, len(data)) == data
+        with cache._encoded_parts(data) as (header, payload):
+            here = int(ffi.cast("uintptr_t", ffi.from_buffer(payload)))
+            assert address is None or address == here
+            address = here
+
+
+def test_snapshot_encoder_leases_survive_concurrent_writes_and_failed_publish(tmp_path, monkeypatch):
+    from threading import Barrier
+
+    synchronise = Barrier(2)
+    original = Path.replace
+    raw = os.urandom(cache._MIN_POOLED_BLOCK)
+    compressed = bytes(len(raw))
+
+    def paired_write(key, data):
+        with cache._encoded_parts(memoryview(data)) as parts:
+            assert len(parts) == 2
+            synchronise.wait(timeout=5)
+            cache.atomic_write(tmp_path / key, parts, release_page_cache=True)
+
+    def publish(source, destination):
+        if destination.name == FIRST:
+            raise OSError("injected publication failure")
+        return original(source, destination)
+
+    monkeypatch.setattr(Path, "replace", publish)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        failed = pool.submit(paired_write, FIRST, raw)
+        successful = pool.submit(paired_write, SECOND, compressed)
+        with pytest.raises(OSError, match="injected publication failure"):
+            failed.result(timeout=7)
+        successful.result(timeout=7)
+    assert not (tmp_path / FIRST).exists()
+    assert not list(tmp_path.glob(".pending-*"))
+    assert (tmp_path / SECOND).read_bytes() == cache.encode_block(compressed)
+    assert cache._ENCODER_SLOTS.qsize() == cache._ENCODER_SLOTS.maxsize
+
+
+@pytest.mark.parametrize("fallback", ["missing_cffi", "oversize"])
+def test_snapshot_writer_portable_fallback(tmp_path, monkeypatch, fallback):
+    if fallback == "missing_cffi":
+        monkeypatch.setitem(sys.modules, "zstandard._cffi", None)
+    else:
+        monkeypatch.setattr(cache, "_MAX_POOLED_BLOCK", cache._MIN_POOLED_BLOCK - 1)
+    current = store(tmp_path)
+    data = bytes(cache._MIN_POOLED_BLOCK)
+    assert current.write(FIRST, memoryview(data))
+    assert current.path(FIRST).read_bytes() == cache.encode_block(data)
+
+
 @pytest.mark.parametrize("damage", ["header", "compressed", "checksum"])
 def test_corrupt_read_becomes_a_miss_and_can_be_repaired(tmp_path, damage):
     current = store(tmp_path)

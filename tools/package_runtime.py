@@ -6,7 +6,7 @@ import json
 import tarfile
 from pathlib import Path
 
-from coherence_cli import ROOT, digest, verify_payload
+from coherence_cli import RUNTIME, digest, integration_source, verify_payload
 
 PATCHES = [
     "bootstrap_radiance_release.py",
@@ -59,11 +59,7 @@ PATCHES = [
 def package(source, output):
     manifest = verify_payload(source)
     support = "support/libhsa-runtime64.so.1.21.0"
-    backoff = json.loads(
-        (
-            ROOT / "experiments/radiance-public/rocr-poll-backoff/runtime.json"
-        ).read_text()
-    )
+    backoff = json.loads((RUNTIME / "rocr-poll-backoff/runtime.json").read_text())
     if digest(source / support) != backoff["library_sha256"]:
         raise ValueError("ROCr backoff library mismatch")
     paths = sorted([*manifest["files"], "optimized-release.json", support])
@@ -79,13 +75,18 @@ def package(source, output):
             with path.open("rb") as data:
                 archive.addfile(record, data)
     patch_paths = ["experiments/radiance-public/" + name for name in PATCHES]
+    patch_paths.extend(
+        [
+            "runtime/radiance/radiance_json_tool_parser.py",
+            "runtime/radiance/radiance_compact_json_tool_parser.py",
+            "runtime/radiance/radiance_compact_json_reasoning.py",
+        ]
+    )
     patch_paths += [
         "src/qwen_r9700_lab/" + name
-        for name in ("radiance_cache.py", "radiance_memory.py", "radiance_cache_telemetry.py", "radiance_request_timeline.py", "radiance_prefix_lineage.py", "radiance_prefix_runtime.py", "radiance_token_continuation.py", "radiance_token_continuation_runtime.py", "radiance_pinned_memory.py", "radiance_kfd_trace.py")
+        for name in ("chat_scheduling.py", "radiance_admission.py", "radiance_cache.py", "radiance_memory.py", "radiance_cache_telemetry.py", "radiance_request_timeline.py", "radiance_prefix_lineage.py", "radiance_prefix_runtime.py", "radiance_token_continuation.py", "radiance_token_continuation_runtime.py", "radiance_pinned_memory.py", "radiance_kfd_trace.py")
     ]
-    profile = json.loads(
-        (ROOT / "experiments/radiance-public/runtime-radiance-1.0.16.json").read_text()
-    )
+    profile = json.loads((RUNTIME / "runtime-radiance-1.0.16.json").read_text())
     return {
         "schema": "urn:coherence:release:v1",
         "version": "0.1.0",
@@ -97,7 +98,7 @@ def package(source, output):
         "image": "docker.io/magiccodingman/vllm-radiance@" + profile["image_digest"],
         "upstream_commit": profile["source_commit"],
         "patch_files": patch_paths,
-        "integration_sha256": {name: digest(ROOT / name) for name in patch_paths},
+        "integration_sha256": {name: digest(integration_source(name)) for name in patch_paths},
         "support_files": {support: backoff["library_sha256"]},
         "scope": "Frozen serving payload; existing nine-slot state layout; full-head numerical controls and separate approximate global-512 head. Repackaging does not create new GPU qualification.",
     }

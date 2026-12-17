@@ -58,7 +58,8 @@ def prepare(
     activation_tiles_qualification=None,
     gdn_qualification=None,
 ):
-    source = Path(__file__).resolve().parent
+    # Freeze the regular serving files. The experiment directory contains compatibility links.
+    source = Path(__file__).resolve().parents[2] / "runtime/radiance"
     manifest = json.loads((parent / "optimized-release.json").read_text())
     profile = json.loads(profile.read_text())
     if profile["optimized_d7"]["manifest_sha256"] != digest(

@@ -304,6 +304,7 @@ def _read_sse(
     reasoning_parts: list[str] = []
     unclassified_parts: list[str] = []
     usage: dict[str, Any] = {}
+    timings: dict[str, Any] = {}
     finish_reason: str | None = None
     started = time.monotonic() if started is None else started
     first_data: float | None = None
@@ -312,7 +313,7 @@ def _read_sse(
     rate_samples: list[tuple[float, int]] = []
 
     def consume(frame: str) -> None:
-        nonlocal done, finish_reason, usage, first_data, last_data, first_count
+        nonlocal done, finish_reason, usage, timings, first_data, last_data, first_count
         data = "\n".join(data_lines)
         data_lines.clear()
         if not data:
@@ -327,6 +328,8 @@ def _read_sse(
             raise RuntimeError("backend returned an inference error (body withheld)")
         if event.get("usage") is not None:
             usage = event["usage"]
+        if isinstance(event.get("timings"), dict):
+            timings.update(event["timings"])
         for choice in event.get("choices", []):
             if choice.get("index", 0) != 0:
                 raise RuntimeError("benchmark expects one completion choice")
@@ -455,6 +458,7 @@ def _read_sse(
     return {
         "token_ids": output_ids,
         "usage": usage,
+        "timings": timings,
         "finish_reason": finish_reason,
         "first_token_seconds": (first_data or started) - started,
         "first_stream_token_count": first_count,
