@@ -1,0 +1,12 @@
+[Unit]
+Description=Deduplicate identical compressed Qwen3.8 chat snapshots
+ConditionPathIsMountPoint=/mnt/ai-nvme
+
+[Service]
+Type=oneshot
+WorkingDirectory=/mnt/ai-nvme/llm/qwen/services/qwen3.8/snapshot-maintenance
+ExecStart=/usr/bin/python3 -B -m maintenance.kv_snapshot
+Nice=15
+IOSchedulingClass=idle
+UMask=0077
+TimeoutStartSec=15min

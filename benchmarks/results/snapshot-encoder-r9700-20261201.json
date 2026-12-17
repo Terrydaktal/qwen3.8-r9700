@@ -1,0 +1,206 @@
+{
+  "date_utc": "2026-12-01",
+  "hardware": "Single Radeon AI PRO R9700 (32 GiB)",
+  "measurement": "Unprofiled D7 decode in isolated Coherence worker under concurrent synthetic filesystem writes",
+  "model": "Qwen3.8-27B MXFP4, FP8 DFlash2 drafter",
+  "runtime_abi": "cc941bc56e442ca30594e166d5310593d9e3114ac463860131c3a79a9f4581d0",
+  "data_abi": "c950b8bd7955820b387d91f7d66d10749ce53dec3af78c5dc4c4b8fe751fda1d",
+  "source_sha256": {
+    "stock_writer": "6c74fb85098c51056a6bc905ea3628c2a95b4b2b0107fcae30bde35f85a6f5db",
+    "pooled_writer": "a52c897f6f5f2b9b18abaaeb3a522c897db925d55f9827387ea5fbe091620653",
+    "isolated_worker_probe": "4ddee67839cf84dbd74ba5e8c184145e335f0715f78d4a9f1dc6853e4bc8ab3d",
+    "isolated_controller": "8053252338967ad3f297b2d7085b8e2c965b6419ade628a0f8ea5eb7d5c70504"
+  },
+  "configuration": {
+    "input_tokens": 49157,
+    "cached_input_tokens": 49129,
+    "generated_tokens": 4096,
+    "generated_token_ids_sha256": "224226d074d73ba83198a2d0fd879465f0b94a641be405531476a515c9d035d9",
+    "sample_order": [
+      "stock",
+      "pooled",
+      "pooled",
+      "stock"
+    ],
+    "parallel_writer_threads": 2,
+    "paired_jobs_per_pass": 6,
+    "blocks_per_job": 2,
+    "raw_bytes_per_block": 27000832,
+    "seconds_between_pairs": 0.22,
+    "seconds_between_passes": 0.9,
+    "synthetic_block": "Deterministic PRNG random prefix (84.5% of bytes) followed by zeros",
+    "process": "Both writers loaded and run inside the same GPU worker during the same generated continuation."
+  },
+  "method": {
+    "round_overlap": "A recorded D7 decode completion time minus its duration intersects the wall-clock start/end of at least one write job, with one count per round.",
+    "preceding_control": "Whole D7 rounds in the 650 ms window ending 50 ms before each first write, with no injected write active.",
+    "quantiles": "Median of the sample; p95 is sorted value at round(0.95 * (n - 1)).",
+    "kfd_window": "Cumulative per-GPU-worker KFD counters from 5 Hz samples within 250 ms either side of each arm.",
+    "minor_faults": "RUSAGE_THREAD deltas inside the two executing filesystem threads."
+  },
+  "passes": [
+    {
+      "pass_number": 1,
+      "writer": "stock",
+      "rounds_overlapping_writes": {
+        "count": 24,
+        "median_ms": 39.63,
+        "p95_ms": 42.11,
+        "max_ms": 59.2
+      },
+      "preceding_control_rounds": {
+        "count": 15,
+        "median_ms": 39.55,
+        "p95_ms": 40.1,
+        "max_ms": 40.53
+      },
+      "synthetic_store_job_wall": {
+        "count": 12,
+        "median_ms": 116.81,
+        "p95_ms": 122.35,
+        "max_ms": 122.94
+      },
+      "writer_thread_minor_faults": 6926,
+      "kfd": {
+        "samples": 13,
+        "delta_evicted_ms": 0,
+        "delta_faults": 0,
+        "delta_page_in": 0,
+        "delta_page_out": 0
+      }
+    },
+    {
+      "pass_number": 2,
+      "writer": "pooled",
+      "rounds_overlapping_writes": {
+        "count": 22,
+        "median_ms": 39.55,
+        "p95_ms": 39.73,
+        "max_ms": 39.79
+      },
+      "preceding_control_rounds": {
+        "count": 16,
+        "median_ms": 39.54,
+        "p95_ms": 39.65,
+        "max_ms": 40.29
+      },
+      "synthetic_store_job_wall": {
+        "count": 12,
+        "median_ms": 100.8,
+        "p95_ms": 107.89,
+        "max_ms": 110.99
+      },
+      "writer_thread_minor_faults": 0,
+      "kfd": {
+        "samples": 12,
+        "delta_evicted_ms": 0,
+        "delta_faults": 0,
+        "delta_page_in": 0,
+        "delta_page_out": 0
+      }
+    },
+    {
+      "pass_number": 3,
+      "writer": "pooled",
+      "rounds_overlapping_writes": {
+        "count": 23,
+        "median_ms": 39.6,
+        "p95_ms": 39.78,
+        "max_ms": 39.84
+      },
+      "preceding_control_rounds": {
+        "count": 16,
+        "median_ms": 39.56,
+        "p95_ms": 39.62,
+        "max_ms": 39.63
+      },
+      "synthetic_store_job_wall": {
+        "count": 12,
+        "median_ms": 104.16,
+        "p95_ms": 115.15,
+        "max_ms": 119.26
+      },
+      "writer_thread_minor_faults": 0,
+      "kfd": {
+        "samples": 13,
+        "delta_evicted_ms": 0,
+        "delta_faults": 0,
+        "delta_page_in": 0,
+        "delta_page_out": 0
+      }
+    },
+    {
+      "pass_number": 4,
+      "writer": "stock",
+      "rounds_overlapping_writes": {
+        "count": 29,
+        "median_ms": 39.63,
+        "p95_ms": 48.12,
+        "max_ms": 50.32
+      },
+      "preceding_control_rounds": {
+        "count": 16,
+        "median_ms": 39.6,
+        "p95_ms": 39.67,
+        "max_ms": 39.72
+      },
+      "synthetic_store_job_wall": {
+        "count": 12,
+        "median_ms": 134.65,
+        "p95_ms": 142.89,
+        "max_ms": 143.04
+      },
+      "writer_thread_minor_faults": 103630,
+      "kfd": {
+        "samples": 13,
+        "delta_evicted_ms": 0,
+        "delta_faults": 0,
+        "delta_page_in": 0,
+        "delta_page_out": 0
+      }
+    }
+  ],
+  "aggregate": {
+    "stock": {
+      "rounds_overlapping_writes": {
+        "count": 53,
+        "median_ms": 39.63,
+        "p95_ms": 46.7,
+        "max_ms": 59.2
+      },
+      "preceding_control_rounds": {
+        "count": 31,
+        "median_ms": 39.6,
+        "p95_ms": 39.91,
+        "max_ms": 40.53
+      },
+      "writer_thread_minor_faults": 110556
+    },
+    "pooled": {
+      "rounds_overlapping_writes": {
+        "count": 45,
+        "median_ms": 39.59,
+        "p95_ms": 39.78,
+        "max_ms": 39.84
+      },
+      "preceding_control_rounds": {
+        "count": 32,
+        "median_ms": 39.56,
+        "p95_ms": 39.63,
+        "max_ms": 40.29
+      },
+      "writer_thread_minor_faults": 0
+    }
+  },
+  "process_cold_disk_restore": {
+    "input_tokens": 47929,
+    "cached_input_tokens": 47901,
+    "output_tokens": 1200,
+    "generated_token_ids_sha256": "e4b5bc2b0615efc4c5ae4051284dea3f84488cc6298067cb59491f956d7785be",
+    "matched_original_1200_output_tokens": true
+  },
+  "limits": [
+    "No KFD eviction occurred with either writer in these four passes. The original 883 ms eviction is unreplicated.",
+    "The comparison measures tail latency while writing a synthetic payload. The unprofiled drive/workload, allocator state and process pressure determine the frequency of stalls."
+  ]
+}

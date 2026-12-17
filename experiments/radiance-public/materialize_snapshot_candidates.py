@@ -38,6 +38,19 @@ def cache_source(source):
         "data = decode_block(encoded, expected_size)",
         "data = decode_block(memoryview(encoded), expected_size)",
     )
+    # Current serving code already writes separate header/payload buffers.
+    # Keep the experiment reproducible against its original pinned source.
+    if "def _encoded_parts(data):" not in source:
+        source = _legacy_segmented_writes(source)
+    source = replace_once(
+        source,
+        "def _maintenance_json(",
+        "import sys as _sys\nChatStore.prepare_publication = parallel_verifier(_sys.modules[__name__], _BUFFER_POOL)\n\n\ndef _maintenance_json(",
+    )
+    return source
+
+
+def _legacy_segmented_writes(source):
     source = replace_once(
         source,
         "def encode_block(data: memoryview | bytes) -> bytes:",
@@ -81,11 +94,6 @@ def _encode_parts(data):
         source,
         "_release_payload_page_cache(stream.fileno(), len(content))",
         "_release_payload_page_cache(stream.fileno(), size)",
-    )
-    source = replace_once(
-        source,
-        "def _maintenance_json(",
-        "import sys as _sys\nChatStore.prepare_publication = parallel_verifier(_sys.modules[__name__], _BUFFER_POOL)\n\n\ndef _maintenance_json(",
     )
     return source
 

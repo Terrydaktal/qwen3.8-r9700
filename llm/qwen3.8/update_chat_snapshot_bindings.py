@@ -11,14 +11,14 @@ from patch_draft_head_initialization import UPSTREAM as DRAFT_UPSTREAM
 from patch_gdn_extreme_decay import LIBRARY_SHA256, PREIMAGE, SOURCE_SHA256
 
 ROOT = Path(__file__).resolve().parents[2]
-BASE = Path(__file__).resolve().parent
+BASE = ROOT / "runtime/radiance"
 
 
 def sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-manifest = json.loads((BASE / "snapshot-abi.json").read_text())
+manifest = json.loads((ROOT / "experiments/radiance-public/snapshot-abi.json").read_text())
 profile = json.loads((BASE / "runtime-radiance-1.0.16.json").read_text())
 prior_path = BASE / "snapshot-abi-chat-cache-v1.json"
 prior = json.loads(prior_path.read_text()) if prior_path.exists() else {}
@@ -146,6 +146,7 @@ manifest["runtime"]["chat_storage"] = {
     "modules": {
         p.name: sha(p)
         for p in (
+            ROOT / "src/qwen_r9700_lab/chat_scheduling.py",
             ROOT / "src/qwen_r9700_lab/radiance_cache.py",
             ROOT / "src/qwen_r9700_lab/radiance_memory.py",
             ROOT / "src/qwen_r9700_lab/radiance_cache_telemetry.py",
@@ -159,6 +160,7 @@ manifest["runtime"]["chat_storage"] = {
             BASE / "radiance_chat_tier.py",
             BASE / "radiance_fair_scheduler.py",
             BASE / "patch_chat_snapshot.py",
+            ROOT / "src/qwen_r9700_lab/radiance_admission.py",
         )
     },
 }
@@ -341,6 +343,10 @@ manifest["runtime"]["token_continuation"] = {
     "processed_state": "Journal records emitted IDs, not an invented processed-token count; existing KV/GDN/conv/drafter endpoint checks decide reusable state.",
     "privacy": "Raw IDs stay in private journal; telemetry emits fixed reasons and counts only.",
 }
+manifest["runtime"]["tool_calls"] = {
+    "parser": "qwen3_xml",
+    "tool_call_format": "xml",
+}
 manifest["storage"]["secondary_tier"] = "qwen_chat_fs"
 manifest["serving"]["effective_chat_template_sha256"] = profile["chat_template_sha256"]
 manifest["serving"]["cudagraph_mode"] = "PIECEWISE"
@@ -507,10 +513,9 @@ for key, value in {
     "REMOTE_LAUNCHER_SHA256": sha(launcher),
 }.items():
     text = re.sub(rf"readonly {key}=[0-9a-f]{{64}}", f"readonly {key}={value}", text)
-text = re.sub(
-    r"readonly REMOTE_ROOT=\S+",
-    "readonly REMOTE_ROOT=/home/lewis/projects/r9700-radiance-1.0.16-20260913",
-    text,
-)
+launcher_root = re.search(r"^readonly launcher_root=(/\S+)$", launcher.read_text(), re.MULTILINE)
+if not launcher_root:
+    raise ValueError("missing absolute service directory in the Radiance launcher")
+text = re.sub(r"readonly REMOTE_ROOT=\S+", f"readonly REMOTE_ROOT={launcher_root[1]}", text)
 launch_helper.write_text(text)
 print(abi)

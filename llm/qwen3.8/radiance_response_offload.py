@@ -8,8 +8,10 @@ before retiring the preceding durable head.
 
 import hashlib
 import json
+from contextlib import contextmanager
 from copy import copy
 from itertools import islice
+from time import perf_counter_ns
 
 SCHEMA = "urn:coherence:response-end:v1"
 
@@ -263,6 +265,7 @@ class CachePreviewStorage:
         self.endpoint = endpoint
         self.secondary_tiers = (self,)
         self.consult_disk = True
+        self.saw_disk_only_hit = False
 
     def response_end_head(self, _context):
         return self.endpoint
@@ -271,11 +274,14 @@ class CachePreviewStorage:
         from qwen_radiance_chat_tier import object_key
         from vllm.v1.kv_offload.base import LookupResult
 
-        block = self.primary._policy.get(key)
+        block = self.primary._policy.get(key) if self.primary is not None else None
         if block is not None:
             return LookupResult.HIT if block.is_ready else LookupResult.HIT_PENDING
         name = object_key(key)
-        if name in self.ram or self.consult_disk and name in self.disk:
+        if name in self.ram:
+            return LookupResult.HIT
+        if self.consult_disk and name in self.disk:
+            self.saw_disk_only_hit = True
             return LookupResult.HIT
         return LookupResult.MISS
 
@@ -330,16 +336,34 @@ def _preview_offload(connector, request, local, view):
     return scratch._lookup(status)
 
 
+@contextmanager
+def _preview_stage(timings, stage):
+    started = perf_counter_ns()
+    try:
+        yield
+    finally:
+        timings[stage] = round((perf_counter_ns() - started) / 1e6, 3)
+
+
 def check_cache_reuse(core, tokens, salt, params):
     """Inspect one settled request's scheduling decision without adding the request."""
-    try:
-        from qwen_radiance_fair_scheduler import bank_key
-        from vllm.sampling_params import SamplingParams
-        from vllm.v1.request import Request
+    timings = {}
+    with _preview_stage(timings, "engine_total"):
+        try:
+            result = _check_cache_reuse(core, tokens, salt, params, timings)
+        except Exception:  # noqa: BLE001 - private check details never leave the engine.
+            result = {"status": "unchecked", "reason": "cache_state_unavailable"}
+    return {**result, "_timings_ms": timings}
 
-        scheduler = core.scheduler
-        if scheduler.requests or scheduler.pending_switch is not None:
-            return {"status": "unchecked", "reason": "scheduler_busy"}
+
+def _check_cache_reuse(core, tokens, salt, params, timings):
+    from vllm.sampling_params import SamplingParams
+    from vllm.v1.request import Request
+
+    scheduler = core.scheduler
+    if scheduler.requests or scheduler.pending_switch is not None:
+        return {"status": "unchecked", "reason": "scheduler_busy"}
+    with _preview_stage(timings, "block_hashes"):
         request = Request(
             request_id="qwen-cache-preview",
             prompt_token_ids=tokens,
@@ -348,18 +372,48 @@ def check_cache_reuse(core, tokens, salt, params):
             cache_salt=salt,
             block_hasher=core.request_block_hasher,
         )
-        request.kv_transfer_params = params
-        request.qwen_cache_preview = True
-        key = bank_key(request)
-        banks = scheduler.banks
-        bank = banks.managers.get(key)
-        if bank is None and not banks.managers and banks.active is None:
-            bank = banks.initial
+    request.kv_transfer_params = params
+    request.qwen_cache_preview = True
+    result = _preview_combined(scheduler, request, tokens, params, timings)
+    if result.get("status") == "checked":
+        # Scratch lookup from offset zero, excluding both parked GPU banks
+        # and the RAM-only tail. Never infer disk coverage from a mixed hit.
+        try:
+            connector = scheduler.connector.connector_scheduler
+            manager = connector.manager
+            if (
+                not connector._req_status
+                and not manager._jobs
+                and not manager._pending_load_submissions
+                and not request.skip_reading_prefix_cache
+            ):
+                (tier,) = manager.secondary_tiers
+                endpoint, _, disk = tier.preview_contents(
+                    params["qwen_chat"], durable_only=True
+                )
+                view = CachePreviewStorage(None, disk, set(), endpoint)
+                durable = _preview_offload(connector, request, 0, view)
+                if type(durable) is int and 0 <= durable < len(tokens):
+                    result["disk_saved_tokens"] = durable
+        except Exception:  # noqa: BLE001 - optional measurement, never disrupt the live preview
+            return result
+    return result
 
-        local = 0
-        divergent = False
-        connector = scheduler.connector
-        if bank is not None:
+
+def _preview_combined(scheduler, request, tokens, params, timings):
+    from qwen_radiance_fair_scheduler import bank_key
+
+    key = bank_key(request)
+    banks = scheduler.banks
+    bank = banks.managers.get(key)
+    if bank is None and not banks.managers and banks.active is None:
+        bank = banks.initial
+
+    local = 0
+    divergent = False
+    connector = scheduler.connector
+    if bank is not None:
+        with _preview_stage(timings, "local_lookup"):
             endpoint = getattr(bank, "qwen_response_end", None)
             if endpoint is not None and scheduler.response_end_enabled:
                 local = endpoint.preview_tokens(request)
@@ -370,38 +424,44 @@ def check_cache_reuse(core, tokens, salt, params):
                 _, local, _, divergent = bank.get_computed_blocks_for_connector(request)
             else:
                 _, local, _ = bank.get_computed_blocks(request)
-        if connector is None:
-            return _checked_preview(len(tokens), local, False)
+    if connector is None:
+        return _checked_preview(len(tokens), local, False)
 
-        offload = connector.connector_scheduler
-        manager = offload.manager
-        tiers = manager.secondary_tiers
-        if len(tiers) != 1 or not hasattr(tiers[0], "preview_contents"):
-            return {"status": "unchecked", "reason": "unsupported_cache_tiers"}
-        if offload._req_status or manager._jobs or manager._pending_load_submissions:
-            return {"status": "unchecked", "reason": "cache_transfer_pending"}
-        if request.skip_reading_prefix_cache:
-            return _checked_preview(len(tokens), local, False)
+    offload = connector.connector_scheduler
+    manager = offload.manager
+    tiers = manager.secondary_tiers
+    if len(tiers) != 1 or not hasattr(tiers[0], "preview_contents"):
+        return {"status": "unchecked", "reason": "unsupported_cache_tiers"}
+    if offload._req_status or manager._jobs or manager._pending_load_submissions:
+        return {"status": "unchecked", "reason": "cache_transfer_pending"}
+    if request.skip_reading_prefix_cache:
+        return _checked_preview(len(tokens), local, False)
 
+    with _preview_stage(timings, "snapshot_inventory"):
         endpoint, ram, disk = tiers[0].preview_contents(params["qwen_chat"])
-        view = CachePreviewStorage(manager.primary_tier, disk, ram, endpoint)
-        local_aligned = local - local % scheduler.block_size
+    view = CachePreviewStorage(manager.primary_tier, disk, ram, endpoint)
+    local_aligned = local - local % scheduler.block_size
+    with _preview_stage(timings, "offload_lookup"):
         hit = _preview_offload(offload, request, local_aligned, view)
-        if hit is None:
-            return {"status": "unchecked", "reason": "cache_transfer_pending"}
+    if hit is None:
+        return {"status": "unchecked", "reason": "cache_transfer_pending"}
+    with _preview_stage(timings, "promotion_capacity"):
         if not view.can_stage(request):
             return {"status": "unchecked", "reason": "promotion_capacity_unverified"}
-        if hit <= local - local_aligned:
-            if divergent:
+    if hit <= local - local_aligned:
+        if divergent:
+            with _preview_stage(timings, "local_fallback"):
                 _, local, _ = bank.get_computed_blocks(request)
-            return _checked_preview(len(tokens), local, False)
-        view.consult_disk = False
+        return _checked_preview(len(tokens), local, False)
+    if not view.saw_disk_only_hit:
+        # Every lookup returned the same result it would without the disk tier.
+        return _checked_preview(len(tokens), local_aligned + hit, False)
+    view.consult_disk = False
+    with _preview_stage(timings, "without_disk_lookup"):
         without_disk = _preview_offload(offload, request, local_aligned, view)
-        if without_disk is None:
-            return {"status": "unchecked", "reason": "cache_transfer_pending"}
-        return _checked_preview(len(tokens), local_aligned + hit, without_disk < hit)
-    except Exception:  # noqa: BLE001 - private check details never leave the engine.
-        return {"status": "unchecked", "reason": "cache_state_unavailable"}
+    if without_disk is None:
+        return {"status": "unchecked", "reason": "cache_transfer_pending"}
+    return _checked_preview(len(tokens), local_aligned + hit, without_disk < hit)
 
 
 def _checked_preview(total, matched, disk_restore_pending):

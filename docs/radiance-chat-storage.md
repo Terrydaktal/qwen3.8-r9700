@@ -172,7 +172,7 @@ acknowledged without creating `.bin` files.
 The storage lives on `ai` under:
 
 ```text
-~/.cache/qwen-radiance-public-clean-snapshot-v1/snapshots/<ABI>/data/
+/mnt/ai-nvme/llm/qwen/snapshots/qwen3.8/<ABI>/data/
 └── qwen-chat-cache-v1/
     ├── .engine.lock
     └── <chat SHA256>/
@@ -218,7 +218,7 @@ checking their owner, mode, link count, and live file descriptors, so an old 18 
 arena cannot prevent the replacement runtime from starting. The new
 `snapshot-abi-chat-cache-v1.json` pins the modules and serving contract; the older
 ABI and its data remain separate. After reviewing future runtime changes, run
-`python3 experiments/radiance-public/update_chat_snapshot_bindings.py` to refresh
+`python3 runtime/radiance/update_chat_snapshot_bindings.py` to refresh
 these hashes, then validate and deploy all corresponding modules together.
 
 The [September 13 release upgrade](radiance-release-upgrade-20260913.md) moves to

@@ -1,0 +1,9 @@
+[Unit]
+Description=Check for duplicate Qwen3.8 chat blocks while the worker is offline
+
+[Timer]
+OnActiveSec=30min
+OnUnitInactiveSec=30min
+
+[Install]
+WantedBy=timers.target

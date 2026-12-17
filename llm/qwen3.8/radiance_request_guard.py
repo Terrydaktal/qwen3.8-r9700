@@ -3,12 +3,24 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
+import math
 import os
+import re
+import time
+import uuid
 
 from starlette.responses import JSONResponse
 
-_cache_preview_lock = asyncio.Lock()
+_cache_preview_job = None
+_cache_preview_clients = 0
+_MAX_PREVIEW_CLIENTS = 4
+_MAX_PREVIEW_BODY = 8 * 1024 * 1024
+_ENGINE_PREVIEW_STAGES = (
+    "engine_total", "block_hashes", "local_lookup", "snapshot_inventory",
+    "offload_lookup", "promotion_capacity", "without_disk_lookup", "local_fallback",
+)
 
 
 async def require_snapshot_abi(request, call_next):
@@ -48,36 +60,126 @@ async def require_snapshot_abi(request, call_next):
     return await call_next(request)
 
 
+def _preview_elapsed(timings, stage, started):
+    timings[stage] = round((time.monotonic_ns() - started) / 1e6, 3)
+
+
+def _preview_response(payload, code, timings, preview_id, coalesced, include_timings):
+    try:
+        try:
+            import qwen_radiance_request_timeline as timeline
+        except ModuleNotFoundError as error:
+            if error.name != "qwen_radiance_request_timeline":
+                raise
+            from qwen_r9700_lab import radiance_request_timeline as timeline
+        timeline._api_recorder()
+        now = time.monotonic_ns()
+        request_id = hashlib.sha256(preview_id.encode()).hexdigest()
+        for name, elapsed in timings.items():
+            timeline._emit(
+                "cache_preview_" + name,
+                point_ns=now,
+                request_id=request_id,
+                cache_preview_ms=elapsed,
+            )
+    except Exception:  # noqa: BLE001, S110 - diagnostics never fail the preview
+        pass
+    return JSONResponse(
+        {
+            **payload,
+            "timings_ms": timings,
+            "preview_id": preview_id,
+            "coalesced": coalesced,
+        }
+        if include_timings
+        else payload,
+        status_code=code,
+    )
+
+
 async def check_cache_reuse_control(request):
     """Inspect the exact supplied chat payload with no scheduler submission."""
+    global _cache_preview_job, _cache_preview_clients
     for middleware in request.app.user_middleware:
         if middleware.cls.__name__ == "AuthenticationMiddleware":
             verifier = middleware.cls(app=None, **middleware.kwargs)
             if not verifier.verify_token(request.headers):
                 return JSONResponse({"error": "Unauthorized"}, status_code=401)
-    # Opening several idle windows must not queue their full tokenization
-    # behind one another or add that work to the serving loop all at once.
-    if _cache_preview_lock.locked():
-        return JSONResponse({"status": "unchecked", "reason": "preview_busy"})
-    async with _cache_preview_lock:
+    started = time.monotonic_ns()
+    preview_id = request.headers.get("x-qwen-cache-preview-id", "")
+    include_timings = (
+        isinstance(preview_id, str)
+        and re.fullmatch(r"[0-9a-f]{32}", preview_id) is not None
+    )
+    if not include_timings:
+        preview_id = uuid.uuid4().hex
+    timings = {}
+    coalesced = False
+    status = 200
+    if _cache_preview_clients >= _MAX_PREVIEW_CLIENTS:
+        payload = {"status": "unchecked", "reason": "preview_busy"}
+    else:
+        _cache_preview_clients += 1
         try:
             async with asyncio.timeout(6):
-                return await _render_cache_reuse_control(request)
+                raw = bytearray()
+                async for chunk in request.stream():
+                    if len(chunk) > _MAX_PREVIEW_BODY - len(raw):
+                        raise ValueError("cache preview request too large")
+                    raw.extend(chunk)
+                _preview_elapsed(timings, "body", started)
+
+                # Match exact bytes. Tool/schema key order can affect rendering.
+                key = (id(request.app), hashlib.sha256(raw).digest())
+                job = _cache_preview_job
+                if job is not None and not job[1].done() and job[0] != key:
+                    payload = {"status": "unchecked", "reason": "preview_busy"}
+                else:
+                    coalesced = job is not None and not job[1].done()
+                    if not coalesced:
+                        job = (
+                            key,
+                            asyncio.create_task(
+                                _run_cache_reuse_control(request.app, raw, key)
+                            ),
+                        )
+                        _cache_preview_job = job
+                    # Disconnecting a Pi window leaves the shared work available
+                    # to any other window with the same request.
+                    payload, status, measured = await asyncio.shield(job[1])
+                    timings.update(measured)
         except TimeoutError:
-            return JSONResponse({"status": "unchecked", "reason": "preview_timeout"})
+            payload = {"status": "unchecked", "reason": "preview_timeout"}
+        except (ValueError, TypeError, UnicodeDecodeError):
+            payload, status = {"error": "invalid cache preview request"}, 400
+        finally:
+            _cache_preview_clients -= 1
+    _preview_elapsed(timings, "total", started)
+    return _preview_response(
+        payload, status, timings, preview_id, coalesced, include_timings
+    )
 
 
-async def _render_cache_reuse_control(request):
+async def _run_cache_reuse_control(app, raw, key):
+    timings = {}
     try:
-        raw = bytearray()
-        async for chunk in request.stream():
-            raw.extend(chunk)
-            if len(raw) > 8 * 1024 * 1024:
-                raise ValueError("cache preview request too large")
+        async with asyncio.timeout(5.75):
+            return await _render_cache_reuse_control(app, raw, key, timings)
+    except TimeoutError:
+        return {"status": "unchecked", "reason": "preview_timeout"}, 200, timings
+
+
+async def _render_cache_reuse_control(app, raw, key, timings):
+    started = time.monotonic_ns()
+    try:
         payload = json.loads(raw)
         if not isinstance(payload, dict) or set(payload) - {
-            "model", "messages", "tools", "chat_template_kwargs",
-            "cache_salt", "kv_transfer_params",
+            "model",
+            "messages",
+            "tools",
+            "chat_template_kwargs",
+            "cache_salt",
+            "kv_transfer_params",
         }:
             raise ValueError("unsupported cache preview parameters")
         params = payload.get("kv_transfer_params")
@@ -87,10 +189,9 @@ async def _render_cache_reuse_control(request):
             or set(params) - {"qwen_chat", "qwen_snapshot_abi"}
         ):
             raise ValueError("unsupported cache preview identity")
-        if not os.environ.get("QWEN_RADIANCE_CACHE_ABI") or params.get(
-            "qwen_snapshot_abi"
-        ) != os.environ["QWEN_RADIANCE_CACHE_ABI"]:
-            return JSONResponse({"error": "cache preview ABI differs"}, status_code=409)
+        abi = os.environ.get("QWEN_RADIANCE_CACHE_ABI")
+        if not abi or params.get("qwen_snapshot_abi") != abi:
+            return {"error": "cache preview ABI differs"}, 409, timings
         try:
             from qwen_radiance_cache import cache_salt
         except ModuleNotFoundError as error:
@@ -107,7 +208,10 @@ async def _render_cache_reuse_control(request):
             {**payload, "stream": True, "add_special_tokens": False}
         )
     except (ValueError, TypeError, UnicodeDecodeError):
-        return JSONResponse({"error": "invalid cache preview request"}, status_code=400)
+        return {"error": "invalid cache preview request"}, 400, timings
+    finally:
+        _preview_elapsed(timings, "validation", started)
+
     try:
         try:
             from qwen_radiance_token_continuation_runtime import prepare_cache_reuse
@@ -118,21 +222,58 @@ async def _render_cache_reuse_control(request):
                 prepare_cache_reuse,
             )
 
-        serving = request.app.state.openai_serving_chat
+        serving = app.state.openai_serving_chat
         if not serving.models.is_base_model(chat_request.model):
-            return JSONResponse({"status": "unchecked", "reason": "unsupported_model"})
-        tokens, still_current = await prepare_cache_reuse(serving, chat_request)
-        result = await asyncio.wait_for(
-            request.app.state.engine_client.engine_core.call_utility_async(
-                "qwen_check_cache_reuse", tokens, chat_request.cache_salt, params
-            ),
-            timeout=5,
-        )
-        if result.get("status") == "checked" and not still_current():
-            return JSONResponse({"status": "unchecked", "reason": "continuation_changed"})
+            return {"status": "unchecked", "reason": "unsupported_model"}, 200, timings
+
+        started = time.monotonic_ns()
+        try:
+            tokens, still_current = await prepare_cache_reuse(
+                serving,
+                chat_request,
+                cache_key=(abi, *key),
+                timings=timings,
+            )
+        finally:
+            _preview_elapsed(timings, "preparation", started)
+
+        started = time.monotonic_ns()
+        try:
+            result = await asyncio.wait_for(
+                app.state.engine_client.engine_core.call_utility_async(
+                    "qwen_check_cache_reuse", tokens, chat_request.cache_salt, params
+                ),
+                timeout=5,
+            )
+        finally:
+            _preview_elapsed(timings, "scheduler_rpc", started)
+        result = dict(result)
+        measured = result.pop("_timings_ms", {})
+        for name in _ENGINE_PREVIEW_STAGES:
+            elapsed = measured.get(name)
+            if (
+                type(elapsed) in (int, float)
+                and math.isfinite(elapsed)
+                and 0 <= elapsed <= 60_000
+            ):
+                timings[name] = elapsed
+        started = time.monotonic_ns()
+        try:
+            if result.get("status") == "checked" and not still_current():
+                return (
+                    {"status": "unchecked", "reason": "continuation_changed"},
+                    200,
+                    timings,
+                )
+        finally:
+            timings["journal_revalidate"] = round(
+                timings.get("journal_revalidate", 0)
+                + (time.monotonic_ns() - started) / 1e6,
+                3,
+            )
     except Exception:  # noqa: BLE001 - keep private rendering errors out of HTTP responses.
-        return JSONResponse({"status": "unchecked", "reason": "preview_unavailable"})
-    return JSONResponse(result)
+        return {"status": "unchecked", "reason": "preview_unavailable"}, 200, timings
+    return result, 200, timings
 
 
 async def prepare_compaction_control(request):
@@ -268,4 +409,6 @@ async def priority_control(request):
             },
             status_code=503,
         )
+    if result.get("applied") is False:
+        return JSONResponse(result, status_code=409)
     return JSONResponse(result)

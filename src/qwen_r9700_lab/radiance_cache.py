@@ -13,6 +13,7 @@ import fcntl
 import hashlib
 import json
 import os
+import queue
 import re
 import shlex
 import shutil
@@ -76,7 +77,7 @@ except ModuleNotFoundError as error:
 
             cache_telemetry = _HostCacheTelemetry()
 
-DEFAULT_ROOT = "/home/lewis/.cache/qwen-radiance-public-clean-snapshot-v1"
+DEFAULT_ROOT = "/mnt/ai-nvme/llm/qwen/state/qwen3.8"
 FORMAT = "qwen-chat-cache-v1"
 HEADER = struct.Struct(">8sQ32s")
 COMPRESSED = b"QWENKV1Z"
@@ -220,18 +221,20 @@ def release_model_file_cache(runner) -> None:
     runner._qwen_model_file_cache_released = True
 
 
-def atomic_write(path: Path, content: bytes, *, release_page_cache: bool = False) -> None:
+def atomic_write(path: Path, content: bytes | tuple, *, release_page_cache: bool = False) -> None:
+    parts = content if isinstance(content, tuple) else (content,)
+    size = sum(map(len, parts))
     fd, name = tempfile.mkstemp(prefix=".pending-", dir=path.parent)
     temporary = Path(name)
     try:
         with os.fdopen(fd, "wb") as stream:
-            with cache_telemetry.span("disk_write", bytes=len(content)):
-                stream.write(content)
+            with cache_telemetry.span("disk_write", bytes=size):
+                stream.writelines(parts)
                 stream.flush()
             with cache_telemetry.span("file_fsync"):
                 os.fsync(stream.fileno())
             if release_page_cache:
-                _release_payload_page_cache(stream.fileno(), len(content))
+                _release_payload_page_cache(stream.fileno(), size)
         with cache_telemetry.span("file_publish"):
             temporary.replace(path)
         sync_directory(path.parent)
@@ -303,6 +306,87 @@ def encode_block(data: memoryview | bytes) -> bytes:
         digest = hashlib.sha256(data).digest()
     with cache_telemetry.span("encoded_buffer_copy", bytes=len(payload)):
         return HEADER.pack(magic, len(data), digest) + bytes(payload)
+
+
+class _SnapshotEncoder:
+    """A single-owner, one-shot zstd encoder with a reusable output area."""
+
+    def __init__(self, ffi, lib):
+        self.ffi, self.lib = ffi, lib
+        context = lib.ZSTD_createCCtx()
+        if context == ffi.NULL:
+            raise MemoryError("allocating snapshot compression context")
+        self.context = ffi.gc(context, lib.ZSTD_freeCCtx)
+        for parameter, value in ((lib.ZSTD_c_compressionLevel, 1),
+                                 (lib.ZSTD_c_contentSizeFlag, 1),
+                                 (lib.ZSTD_c_checksumFlag, 1)):
+            self.check(lib.ZSTD_CCtx_setParameter(context, parameter, value))
+        self.capacity = lib.ZSTD_compressBound(_MAX_POOLED_BLOCK)
+        # Reserve once. Pages become resident as the compressor writes them.
+        allocate = ffi.new_allocator(should_clear_after_alloc=False)
+        self.buffer = allocate("char[]", self.capacity)
+
+    def check(self, result):
+        if self.lib.ZSTD_isError(result):
+            import zstandard
+            raise zstandard.ZstdError(self.ffi.string(self.lib.ZSTD_getErrorName(result)).decode())
+        return result
+
+    def encode(self, data):
+        size = len(data)
+        source = self.ffi.from_buffer(data)
+        with cache_telemetry.span("compression", bytes=size):
+            # One shot pledges the exact source size and preserves the existing
+            # frame, including its checksum and single-segment/window choice.
+            written = self.check(self.lib.ZSTD_compress2(
+                self.context, self.buffer, self.capacity, source, size
+            ))
+        if written < size:
+            magic = COMPRESSED
+            payload = memoryview(self.ffi.buffer(self.buffer, written))
+        else:
+            magic = RAW
+            # Keep ownership of the bytes being hashed and published even for
+            # callers passing a writable view. Reuse the same destination.
+            self.ffi.memmove(self.buffer, source, size)
+            payload = memoryview(self.ffi.buffer(self.buffer, size))
+            data = payload
+        with cache_telemetry.span("checksum", bytes=size):
+            digest = hashlib.sha256(data).digest()
+        return HEADER.pack(magic, size, digest), payload
+
+
+# The serving engine has eight filesystem workers. Limit resident scratch even
+# for other callers making more threads, and allocate only on first use.
+_ENCODER_SLOTS = queue.LifoQueue(8)
+for _ in range(_ENCODER_SLOTS.maxsize):
+    _ENCODER_SLOTS.put(None)
+_MIN_POOLED_BLOCK = 1024**2
+_MAX_POOLED_BLOCK = 32 * 1024**2
+
+
+@contextlib.contextmanager
+def _encoded_parts(data):
+    # Host-side Python installs may omit the bundled CFFI binding. Use the
+    # portable encoder for those, small control/test blocks, and oversized data.
+    if _MIN_POOLED_BLOCK <= len(data) <= _MAX_POOLED_BLOCK:
+        import zstandard
+        try:
+            from zstandard._cffi import ffi, lib
+        except ImportError:
+            pass
+        else:
+            major, minor, patch = zstandard.ZSTD_VERSION
+            if lib.ZSTD_versionNumber() == major * 10000 + minor * 100 + patch:
+                encoder = _ENCODER_SLOTS.get()
+                try:
+                    if encoder is None:
+                        encoder = _SnapshotEncoder(ffi, lib)
+                    yield encoder.encode(data)
+                finally:
+                    _ENCODER_SLOTS.put(encoder)
+                return
+    yield (encode_block(data),)
 
 
 def decode_block(data: bytes, expected_size: int) -> bytes:
@@ -537,10 +621,10 @@ class ChatStore:
                             counts["reused_blocks"] += 1
                             continue
                         started = time.monotonic()
-                        encoded = encode_block(data)
-                        counts["compression_seconds"] += time.monotonic() - started
-                        atomic_write(path, encoded, release_page_cache=True)
-                        counts["written_file_bytes"] += len(encoded)
+                        with _encoded_parts(data) as parts:
+                            counts["compression_seconds"] += time.monotonic() - started
+                            atomic_write(path, parts, release_page_cache=True)
+                            counts["written_file_bytes"] += sum(map(len, parts))
                         counts["written_raw_bytes"] += len(data)
                         counts["written_blocks"] += 1
             except Exception:
@@ -972,6 +1056,12 @@ def _owned_test_files(directory: Path) -> list[Path]:
     return files
 
 
+def snapshot_directory(root):
+    # Host deployments separate durable checkpoints from controller state.
+    # The container and isolated tests keep their local snapshots subdirectory.
+    return Path("/mnt/ai-nvme/llm/qwen/snapshots/qwen3.8") if root == Path(DEFAULT_ROOT) else root / "snapshots"
+
+
 def purge_test_chats(cache_root: Path, *, abi=None, dry_run=False,
                      status_prefix=Path("/dev/shm/qwen-radiance-fair-public"),
                      tail_path=Path("/dev/shm/qwen-radiance-snapshot-tail.json")) -> dict:
@@ -988,7 +1078,7 @@ def purge_test_chats(cache_root: Path, *, abi=None, dry_run=False,
     real_directory(root)
     if root.resolve() != root:
         raise ValueError("cache root must not contain symlinks")
-    snapshots = root / "snapshots"
+    snapshots = snapshot_directory(root)
     real_directory(snapshots)
     result = {"schema": "urn:coherence:cache-purge-tests:v1", "dry_run": dry_run,
               "removed_file_bytes": 0, "chats": [], "skipped": []}
@@ -1144,15 +1234,16 @@ def retire_incompatible_snapshots(data_root: Path, *, apply=False, chat_ids=None
     snapshots = namespace.parent
     result = {"current_data_abi": namespace.name, "applied": apply,
               "removed_file_bytes": 0, "chats": [], "skipped": []}
-    if data_root.name != "data" or snapshots.name != "snapshots" or not ID.fullmatch(namespace.name):
+    state_root = Path(DEFAULT_ROOT) if snapshots == snapshot_directory(Path(DEFAULT_ROOT)) else snapshots.parent
+    if data_root.name != "data" or snapshots != snapshot_directory(state_root) or not ID.fullmatch(namespace.name):
         return result
     if chat_ids is not None and any(not ID.fullmatch(value) for value in chat_ids):
         raise ValueError("invalid retirement chat identity")
-    ledger_path = snapshots.parent / "snapshot-retirements.json"
+    ledger_path = state_root / "snapshot-retirements.json"
     if ledger_path.is_symlink():
         raise ValueError("snapshot retirement ledger is a symlink")
     # One maintenance worker or operator at a time, without blocking a startup.
-    lock_fd = os.open(snapshots.parent / ".snapshot-retirement.lock",
+    lock_fd = os.open(state_root / ".snapshot-retirement.lock",
                       os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     try:
         try:
@@ -1373,7 +1464,7 @@ def main(argv: list[str] | None = None) -> int:
             text=True,
             check=False,
         ).returncode
-    snapshots = Path(args.cache_root).expanduser() / "snapshots"
+    snapshots = snapshot_directory(Path(args.cache_root).expanduser())
     if args.abi and not ID.fullmatch(args.abi):
         parser.error("--abi must be a SHA256 identifier")
     if args.command in ("compact", "flush") and not args.abi:

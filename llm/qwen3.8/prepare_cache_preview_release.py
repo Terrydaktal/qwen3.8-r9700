@@ -8,7 +8,7 @@ from pathlib import Path
 
 BASE = Path(__file__).resolve().parent
 REPO = BASE.parent.parent
-RUNTIME = BASE
+RUNTIME = REPO / "runtime/radiance"
 MANIFEST = "snapshot-abi-chat-cache-v1.json"
 LAUNCHER = "launch_public_clean_snapshot_server.sh"
 FRONTEND = "pi-radiance-launch-helper"
@@ -28,9 +28,15 @@ def prepare(output, candidate_path=BASE / "cache-preview-release.json"):
     runtime = manifest["runtime"]
     chat_modules = runtime["chat_storage"]["modules"]
     release_modules = runtime["release_files"]
+    new_chat_modules = set(candidate.get("new_chat_modules", ()))
+    if new_chat_modules & (chat_modules.keys() | release_modules.keys()) or (
+        new_chat_modules - candidate["files"].keys()
+    ):
+        raise ValueError("invalid new chat storage module inventory")
     files = {}
     for name, expected in candidate["files"].items():
-        if Path(name).name != name or name not in chat_modules | release_modules:
+        is_chat_module = name in chat_modules or name in new_chat_modules
+        if Path(name).name != name or not (is_chat_module or name in release_modules):
             raise ValueError(f"unexpected overlay module: {name}")
         source = REPO / "src/qwen_r9700_lab" / name
         if not source.is_file():
@@ -38,7 +44,7 @@ def prepare(output, candidate_path=BASE / "cache-preview-release.json"):
         if source.is_symlink() or digest(source.read_bytes()) != expected:
             raise ValueError(f"overlay module differs from candidate: {name}")
         files[name] = source
-        inventory = chat_modules if name in chat_modules else release_modules
+        inventory = chat_modules if is_chat_module else release_modules
         inventory[name] = expected
     manifest_bytes = (json.dumps(manifest, indent=2) + "\n").encode()
     abi = digest(manifest_bytes)

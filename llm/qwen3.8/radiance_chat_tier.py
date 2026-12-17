@@ -331,7 +331,7 @@ class ChatFileSystemTierManager(FileSystemTierManager):
             return metadata.get("response_end")
         return None
 
-    def preview_contents(self, chat):
+    def preview_contents(self, chat, *, durable_only=False):
         """Observe the current tier without activating a generation or touching its LRU."""
         if not self._chat_mutex.acquire(blocking=False):
             raise ValueError("snapshot tier is changing")
@@ -370,7 +370,7 @@ class ChatFileSystemTierManager(FileSystemTierManager):
                 key = (chat["id"], chat["generation"])
                 # Actual admission discards old tail bookkeeping when it first
                 # opens a durable generation or switches to a new one.
-                tail = self._tail_heads.get(key) if registered else None
+                tail = self._tail_heads.get(key) if registered and not durable_only else None
                 if tail is not None:
                     return tail.get("response_end"), set(tail["tail_blocks"]), disk
                 return metadata.get("response_end"), set(), disk

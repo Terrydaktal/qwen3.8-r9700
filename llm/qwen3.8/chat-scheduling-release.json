@@ -1,0 +1,15 @@
+{
+  "parent_runtime_abi": "4daf9c5ebd4471c65e21ecf1ca5a0e08fd829833761995a006d07b39b1e67261",
+  "new_chat_modules": [
+    "chat_scheduling.py",
+    "radiance_admission.py"
+  ],
+  "files": {
+    "chat_scheduling.py": "0dd640214c930c48a96025a734b9ba054df36aa39329f56c4fcfe5a896c1f3af",
+    "patch_chat_snapshot.py": "d46923b553d0bb6eb359a38fc7199514639e481521858bed9b519b6b8c837528",
+    "radiance_admission.py": "12b7bf9366de9498ac46281e014c14c3e5822e383acea042c54ce29a62f49887",
+    "radiance_fair_scheduler.py": "757a3b265a7797f0238259e8b46db7991ab01f015f5a27d5904dc6a097817389",
+    "radiance_request_guard.py": "e9020b3d400cb203538978cb109ac89eb9845a0d4beb2ddbad6874020e872a81",
+    "radiance_request_timeline.py": "3517b46c2b96f4233160db2a1d93552cd2de870d7617392a5b710f7d20ec1521"
+  }
+}

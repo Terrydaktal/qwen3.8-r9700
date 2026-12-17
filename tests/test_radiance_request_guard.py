@@ -53,6 +53,7 @@ def test_stale_pi_request_is_rejected_before_engine_admission(
     "case,status",
     [
         ("valid", 200),
+        ("conflict", 409),
         ("stale", 409),
         ("malformed", 400),
         ("huge", 400),
@@ -61,7 +62,7 @@ def test_stale_pi_request_is_rejected_before_engine_admission(
 )
 def test_priority_route_reaches_cpu_utility_not_inference(monkeypatch, case, status):
     from test_radiance_fair_scheduler import load_module
-    from test_radiance_priority import control
+    from test_radiance_priority import control, own_request
 
     scheduler = load_module(monkeypatch)
     levels = scheduler.AnswerPriorities()
@@ -85,6 +86,8 @@ def test_priority_route_reaches_cpu_utility_not_inference(monkeypatch, case, sta
         called.append(name)
         if case == "unavailable":
             raise RuntimeError("not running")
+        if case == "conflict":
+            return {"applied": False, "error": levels.owner_conflict_error}
         return levels.update(value)
 
     payload = {**control(), "abi": "old" if case == "stale" else "a" * 64}
@@ -114,10 +117,13 @@ def test_priority_route_reaches_cpu_utility_not_inference(monkeypatch, case, sta
     result = asyncio.run(module.require_snapshot_abi(request, inference))
     assert result.status_code == status
     assert called == (
-        ["qwen_answer_priority"] if case in ("valid", "unavailable") else []
+        ["qwen_answer_priority"] if case in ("valid", "conflict", "unavailable") else []
     )
     if case == "valid":
-        assert levels.level(control()["chat_id"] + ":" + "0" * 64) == 1
+        request = own_request(SimpleNamespace(kv_transfer_params={}), control()["chat_id"] + ":" + "0" * 64)
+        assert levels.level(request) == 1
+    if case == "conflict":
+        assert result.content == {"applied": False, "error": levels.owner_conflict_error}
 
 
 @pytest.mark.parametrize(
@@ -234,6 +240,7 @@ def test_compaction_preparation_authenticates_before_cpu_journal_access(
     ("case", "code", "called", "reason"),
     [
         ("valid", 200, True, None),
+        ("coalesced", 200, True, None),
         ("changed", 200, True, "continuation_changed"),
         ("unauthorized", 401, False, None),
         ("old_abi", 409, False, None),
@@ -262,8 +269,15 @@ def test_cache_reuse_preview_only_uses_authenticated_cpu_utility(
     monkeypatch.setitem(sys.modules, protocols.__name__, protocols)
     adapter = ModuleType("qwen_radiance_token_continuation_runtime")
 
-    async def render(_serving, request):
+    render_started, render_finished = asyncio.Event(), asyncio.Event()
+
+    async def render(_serving, request, *, cache_key, timings):
         assert request.stream and request.add_special_tokens is False
+        assert cache_key[0] == "a" * 64
+        timings["render_and_tokenize"] = 123.4
+        if case == "coalesced":
+            render_started.set()
+            await render_finished.wait()
         return [1, 2, 3], lambda: case != "changed"
 
     adapter.prepare_cache_reuse = render
@@ -294,7 +308,9 @@ def test_cache_reuse_preview_only_uses_authenticated_cpu_utility(
     async def utility(*args):
         utility_calls.append(args)
         return {
-            "status": "checked", "total_tokens": 3, "matched_tokens": 2,
+            "status": "checked",
+            "total_tokens": 3,
+            "matched_tokens": 2,
             "disk_restore_pending": False,
         }
 
@@ -312,7 +328,11 @@ def test_cache_reuse_preview_only_uses_authenticated_cpu_utility(
         method="POST",
         url=SimpleNamespace(path="/qwen/check-cache-reuse"),
         stream=stream,
-        headers={"authorization": "Bearer wrong" if case == "unauthorized" else "Bearer fixture"},
+        headers={
+            "authorization": "Bearer wrong"
+            if case == "unauthorized"
+            else "Bearer fixture"
+        },
         app=SimpleNamespace(
             user_middleware=[SimpleNamespace(cls=AuthenticationMiddleware, kwargs={})],
             state=SimpleNamespace(
@@ -325,7 +345,37 @@ def test_cache_reuse_preview_only_uses_authenticated_cpu_utility(
             ),
         ),
     )
-    result = asyncio.run(module.require_snapshot_abi(request, inference))
+    if case == "coalesced":
+
+        async def concurrent():
+            request.headers["x-qwen-cache-preview-id"] = "1" * 32
+            first = asyncio.create_task(module.require_snapshot_abi(request, inference))
+            await render_started.wait()
+            other = SimpleNamespace(
+                **{
+                    **vars(request),
+                    "headers": {
+                        **request.headers,
+                        "x-qwen-cache-preview-id": "2" * 32,
+                    },
+                }
+            )
+            second = asyncio.create_task(module.require_snapshot_abi(other, inference))
+            await asyncio.sleep(0)
+            render_finished.set()
+            original, duplicate = await asyncio.gather(first, second)
+            assert original.content["preview_id"] == "1" * 32
+            assert duplicate.content["preview_id"] == "2" * 32
+            assert original.content["coalesced"] is False
+            assert duplicate.content["coalesced"] is True
+            assert duplicate.content["timings_ms"]["render_and_tokenize"] == 123.4
+            return duplicate
+
+        result = asyncio.run(concurrent())
+    else:
+        result = asyncio.run(module.require_snapshot_abi(request, inference))
     assert result.status_code == code
-    assert utility_calls == ([("qwen_check_cache_reuse", [1, 2, 3], salt, params)] if called else [])
+    assert utility_calls == (
+        [("qwen_check_cache_reuse", [1, 2, 3], salt, params)] if called else []
+    )
     assert result.content.get("reason") == reason

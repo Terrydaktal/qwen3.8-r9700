@@ -400,11 +400,13 @@ def completion_body(spec, chat, prefix, *, stream=False, count=None):
 
 
 def generate(
-    server, spec, chat, prefix, name, *, count=None, stream=False, cancel_after=None, timeout=600
+    server, spec, chat, prefix, name, *, count=None, stream=False, cancel_after=None, timeout=600,
+    priority_lease=None,
 ):
+    body = completion_body(spec, chat, prefix, stream=stream, count=count)
     result = server.client.completion(
         "/v1/completions",
-        completion_body(spec, chat, prefix, stream=stream, count=count),
+        priority_lease.bind(body) if priority_lease else body,
         evidence=server.root / name,
         allow_length=True,
         cancel_after=cancel_after,
@@ -1390,7 +1392,7 @@ def priority(spec, case, root):
                 fa = pool.submit(
                     server.client.completion,
                     "/v1/chat/completions",
-                    body,
+                    la.bind(body),
                     evidence=server.root / "A",
                 )
                 deadline = time.monotonic() + spec["case_timeout_seconds"]
@@ -1416,7 +1418,7 @@ def priority(spec, case, root):
                     try:
                         if levels[1]:
                             lb.change(levels[1]).result()
-                        return generate(server, spec, b, prefix, "B")
+                        return generate(server, spec, b, prefix, "B", priority_lease=lb)
                     finally:
                         lb.release().result()
 
@@ -1435,7 +1437,7 @@ def priority(spec, case, root):
                 follow = tool_continuation(body, result_a)
                 a_continuation_submitted = time.monotonic_ns()
                 continuation = server.client.completion(
-                    "/v1/chat/completions", follow, evidence=server.root / "A-continuation"
+                    "/v1/chat/completions", la.bind(follow), evidence=server.root / "A-continuation"
                 )
                 a_answer_finished = time.monotonic_ns()
                 require(continuation["finish_reason"] == "stop", "priority answer failed to finish")

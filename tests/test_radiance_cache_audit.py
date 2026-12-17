@@ -767,3 +767,19 @@ def test_legacy_compaction_hook_still_retires_generations(tmp_path):
     report = audit.scan(tmp_path)
     assert report["storage"]["fallback"]["file_bytes"] > 0
     assert "GC_LEFTOVERS" not in {item["code"] for row in report["chats"] for item in row["issues"]}
+
+
+def test_engine_sessions_use_physical_root_once_without_following_other_aliases(tmp_path):
+    tasks = tmp_path / "tasks"
+    tasks.mkdir()
+    engine = tmp_path / "Dev/inference"
+    sessions = engine / ".pi/sessions"
+    write_session(sessions / "project/real.jsonl")
+    for alias in ("coherence", "vllm-coherence"):
+        (tasks / alias).symlink_to(engine)
+    rows, problems = cli.discover_sessions([tasks, sessions])
+    assert len(rows) == 1
+    assert not problems
+    rows, problems = cli.discover_sessions([tasks])
+    assert not rows
+    assert len(problems) == 2

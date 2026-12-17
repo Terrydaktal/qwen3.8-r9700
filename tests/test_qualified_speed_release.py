@@ -249,6 +249,14 @@ def test_deployment_receipt_matches_current_sources_and_qualification():
         BASE / "qualified-speed-release.json"
     )
     assert manifest["qualification_sha256"] == release.digest(qualification)
+    # The December 1 smoke run predates the disk-preview service. Keep that
+    # evidence immutable and check current files against the installed release.
+    live = json.loads((results / "qwen38-snapshot-storage-20261217.json").read_text())
+    installed_record = json.loads((results / "qwen38-service-sources-20261217.json").read_text())
+    assert installed_record["earlier_smoke"] == current["current_deployment"]
+    assert installed_record["earlier_smoke_sha256"] == release.digest(ROOT / current["current_deployment"])
+    assert live["release_verified"] and installed_record["service"] == live["qwen38_service"]
+    assert live["qwen38_launcher_sha256"] == release.digest(BASE / "launch_public_clean_snapshot_server.sh")
     for installed, source in (
         ("speed_candidate_worker.py", "speed_candidate_worker.py"),
         ("qwen_radiance_fair_scheduler.py", "radiance_fair_scheduler.py"),
@@ -256,21 +264,15 @@ def test_deployment_receipt_matches_current_sources_and_qualification():
         ("qwen_radiance_response_offload.py", "radiance_response_offload.py"),
         ("qwen_radiance_chat_tier.py", "radiance_chat_tier.py"),
     ):
-        assert receipt["installed_source_hashes"][installed] == release.digest(
-            BASE / source
-        )
+        assert installed in receipt["installed_source_hashes"]
+        assert installed_record["installed_source_hashes"][source] == release.digest(BASE / source)
     snapshot_manifest = BASE / "snapshot-abi-chat-cache-v1.json"
     snapshot = json.loads(snapshot_manifest.read_text())
-    authenticated_abi = receipt.get(
-        "authenticated_manifest_abi", receipt["runtime_abi"]
+    assert installed_record["runtime_abi"] == live["qwen38_runtime_abi"] == release.digest(snapshot_manifest)
+    assert live["qwen38_data_abi"] == snapshot["storage"]["data_abi"]
+    assert installed_record["installed_source_hashes"]["radiance_cache.py"] == (
+        snapshot["runtime"]["chat_storage"]["modules"]["radiance_cache.py"]
     )
-    assert authenticated_abi == release.digest(snapshot_manifest)
-    # A metadata-only refresh can retain the already-running, explicitly
-    # reviewed predecessor. Installed serving sources must still match above.
-    assert receipt["runtime_abi"] in {
-        authenticated_abi,
-        *snapshot["runtime"]["memory_report"]["compatible_runtime_abis"],
-    }
     if "worker_processes" in receipt:
         assert receipt["worker_processes"]
         assert all(

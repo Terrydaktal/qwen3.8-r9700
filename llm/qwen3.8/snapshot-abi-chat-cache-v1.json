@@ -77,12 +77,12 @@
       "qualified-speed-release.json": "a5e184baafc49d9ebe0cc6cb80f6dc5c4a22030fe23b0cd32cddcdb85eadd102",
       "speed_candidate_worker.py": "5558b139f33bdbae1539f06272be39fd8dee2abf80a3d76fbf1fbb21fcfda3fc",
       "runtime-radiance-1.0.16.json": "a675da0db7c2c64a58762e90874eeab6a9319db8d34effa813f0e316d2203675",
-      "radiance_request_guard.py": "f6cae439345513c517d4b2c4967321a7f8710136883d2d8b931e8e3b05242ee6",
+      "radiance_request_guard.py": "e9020b3d400cb203538978cb109ac89eb9845a0d4beb2ddbad6874020e872a81",
       "patch_verify_head_memory.py": "368c9f59d7afa8149bdf6365b9178c03ebf96dd0ff78340464bab0c71e03de48",
       "patch_dflash_sampling_rng.py": "06f7579dd1ca1a36f910256dd4304f9d7ae7fe16b49aeb756668b5cd856786a6",
       "patch_dflash_response_cache.py": "65b63fb943d42ae0e7661fee72abaf37d174c1eee3ce08cfe26b851f4a51b1b0",
-      "radiance_response_end.py": "8b344d6ca09004f7e5ee0caa34fc7d91458c1c86be35e56643423b83e781320e",
-      "radiance_response_offload.py": "78e72e64c24f9445e04233b3a2c77ce4f0bfa98fe7cef298ec614cd4c1bd8c71",
+      "radiance_response_end.py": "d58e738732a78ce972b15f3de410a8efaf9db247df6c11e90daf6aba98ca6e81",
+      "radiance_response_offload.py": "65ab150edf6d532e671121dbb53f9162f7410fdeca9524d7a3b872f8c1900e9d",
       "patch_draft_head_initialization.py": "b414d8477256e5b294460fb60e6aa1f70e5fee636c0bf0b4d4faa835992cd3a5",
       "patch_gdn_initial_prefill.py": "08ee2400af3d35703d9ae9bef931d863c7cbf4009d479a5ce3346fbaae64c86a",
       "patch_gdn_extreme_decay.py": "fe976580b26f83fc0051c0afe1ce0eb9bd7b4391bec9a956e16df20c212cf04e",
@@ -121,7 +121,7 @@
       "extended-context.json": "6e35aabf1afcf2aab0810d68d5c21f682205e1d5b25accc26b9493357f300907",
       "extended_context_bootstrap.py": "2a047e2ece9ea1bc17eedeb547b124ecabd6a88284f72e2dd5bd7cd0240ea5a3",
       "extended_context_prefill.py": "645e5355666c5a0f24c2e9da950079a5fdc8ddb93352285af0024438800feabe",
-      "extended_context_worker.py": "8ff63061a6d25fe9245d568c4f1156bee1347cd453d2a3935e774f25bee68e19",
+      "extended_context_worker.py": "13c950d51e245ca58688da70310ef6f375b160cb26c33f112ccd956ae1e86f73",
       "host_embedding.py": "79540dbed326d69313d87cfa2335859fd1401deb63cc556a7dc5e94ab0d87afa"
     },
     "process_memory_policy": {
@@ -416,19 +416,21 @@
       "format": "qwen-chat-cache-v1",
       "tier": "qwen_chat_fs",
       "modules": {
-        "radiance_cache.py": "efe9c4c2dd62bf065f08eb276c6d19ce215b9f069b38b4ee7fd690c6ad9e2313",
+        "chat_scheduling.py": "0dd640214c930c48a96025a734b9ba054df36aa39329f56c4fcfe5a896c1f3af",
+        "radiance_cache.py": "264462ae9b218585fe393f26fe37755bfd2f34942bbea212ba7d13a512148e53",
         "radiance_memory.py": "d0a9bf9f6be58b1b6ca0df38897d190d84b70d2a35eb4d8e25549cd170cdef03",
-        "radiance_cache_telemetry.py": "a2894a6fb9d14ff8ec8cff1f0c0d99c382e2eabcbf6ba20dbaff400cfc1bca30",
-        "radiance_request_timeline.py": "404fe86905e3191e1a7edca6bc8410b30218a597f2a8b6df1e3f6c243e18306f",
+        "radiance_cache_telemetry.py": "e5e60e56911796e7da429486117d343e7d31260ea43f0091e713feb582074392",
+        "radiance_request_timeline.py": "3517b46c2b96f4233160db2a1d93552cd2de870d7617392a5b710f7d20ec1521",
         "radiance_prefix_lineage.py": "f97f2e0a84ea408287612b636a5e9f9d79594bf2596930e2778cccac7eed5755",
         "radiance_prefix_runtime.py": "b8fa4aa4eb77606e8f3e10b11d7a96edffb5e36cb16e7e4d4c4a3fb6968c5936",
-        "radiance_token_continuation.py": "bad40f796ece837ca59ff1502e70696f4c6a78a4c7074255e5706ad4cba633bf",
-        "radiance_token_continuation_runtime.py": "7a847b830b4efc519c307b16f9b2f513b3fd20f2c604e10b797016433392078d",
+        "radiance_token_continuation.py": "91a381988e3f05e44adb53afcd5ba6918338e63020d3cc31e77ba8262862ea6c",
+        "radiance_token_continuation_runtime.py": "f3f0337d5e1a72c4feba2c7f7c2b32ab18633a14d04b151dd729749a8eb0dfa0",
         "radiance_pinned_memory.py": "2cae967d6fbd835faacf4047e582d9f98f8417b6aa72834d14426d1451eea334",
-        "radiance_kfd_trace.py": "1e9d6e145f4226dd8dd7d2195d2c95f4b2b45260fdf01adecf8cfbaf0bed82f2",
-        "radiance_chat_tier.py": "b5374b9e3f5ce1b7e272607946561d37f177fd8d4d4d53b2523fd032815231a0",
-        "radiance_fair_scheduler.py": "3e51431c60ad71ff871391fcf0689e9cd067a5f52b3c6f171892164ad71e1064",
-        "patch_chat_snapshot.py": "789b4010f125f691fc94fb63fdd8b8d9e8704e8cbf996059d1990569ed6a01e9"
+        "radiance_kfd_trace.py": "b49e36c5434a9eaadacecfedc2e7bd61547bf46052f6c4d4fb1dd7782dee0163",
+        "radiance_chat_tier.py": "457958529a915a6b3bc392e5ec245f5d54752d5cea0d3a820f0e52aaa08e4adb",
+        "radiance_fair_scheduler.py": "757a3b265a7797f0238259e8b46db7991ab01f015f5a27d5904dc6a097817389",
+        "patch_chat_snapshot.py": "d46923b553d0bb6eb359a38fc7199514639e481521858bed9b519b6b8c837528",
+        "radiance_admission.py": "12b7bf9366de9498ac46281e014c14c3e5822e383acea042c54ce29a62f49887"
       }
     },
     "response_end_reuse": {
@@ -531,6 +533,10 @@
       "unsupported": "Canonical rendering on edits, cancellation, concurrency, missing or corrupt journal, unsupported metadata or context limit.",
       "processed_state": "Journal records emitted IDs, not an invented processed-token count; existing KV/GDN/conv/drafter endpoint checks decide reusable state.",
       "privacy": "Raw IDs stay in private journal; telemetry emits fixed reasons and counts only."
+    },
+    "tool_calls": {
+      "parser": "qwen3_xml",
+      "tool_call_format": "xml"
     },
     "extended_context": {
       "max_model_len": 327952,

@@ -97,6 +97,7 @@ def test_endpoint_dependency_set_retains_full_kv_and_only_current_recurrence(
         ("disk", 4, True, None),
         ("evictable_other_chat", 4, True, None),
         ("ram_tail", 4, False, None),
+        ("ram_tail_and_disk", 4, False, None),
         ("primary", 4, False, None),
         ("parked_gpu_endpoint", 23, False, None),
         ("insufficient_primary", None, None, "promotion_capacity_unverified"),
@@ -120,9 +121,9 @@ def test_preview_uses_scratch_cache_matcher_without_touching_scheduler(
     policy_spec = ModuleType("vllm.v1.kv_offload.cpu.policies.lru")
 
     class LRUCachePolicy:
-        evictable_blocks = {
-            (b"other-chat".ljust(32), 0) if mode == "evictable_other_chat" else key: None
-        }
+        def __init__(self):
+            evictable = (b"other-chat".ljust(32), 0) if mode == "evictable_other_chat" else key
+            self.evictable_blocks = {evictable: None}
 
         def get(self, value):
             return SimpleNamespace(is_ready=True) if mode == "primary" and key == value else None
@@ -158,7 +159,9 @@ def test_preview_uses_scratch_cache_matcher_without_touching_scheduler(
     class ScratchMatcher:
         config = SimpleNamespace()
         _events_tracker = object()
-        _req_status = {}
+
+        def __init__(self):
+            self._req_status = {}
 
         def _lookup(self, status):
             assert isinstance(self._events_tracker, offload.CachePreviewEvents)
@@ -166,10 +169,12 @@ def test_preview_uses_scratch_cache_matcher_without_touching_scheduler(
 
     matcher = ScratchMatcher()
     tier = SimpleNamespace(
-        preview_contents=lambda _: (
+        preview_contents=lambda _, *, durable_only=False: (
             None,
-            {object_name} if mode == "ram_tail" else set(),
-            {object_name} if mode in {"disk", "insufficient_primary", "evictable_other_chat"} else set(),
+            {object_name} if mode in {"ram_tail", "ram_tail_and_disk"} else set(),
+            {object_name}
+            if mode in {"disk", "insufficient_primary", "evictable_other_chat", "ram_tail_and_disk"}
+            else set(),
         )
     )
     manager = SimpleNamespace(
@@ -205,6 +210,21 @@ def test_preview_uses_scratch_cache_matcher_without_touching_scheduler(
         ),
     )
     result = offload.check_cache_reuse(core, list(range(26)), "chat-A", {"qwen_chat": {}})
+    timings = result.pop("_timings_ms")
+    expected_timings = {"engine_total"}
+    if mode != "busy":
+        expected_timings.add("block_hashes")
+    if mode == "parked_gpu_endpoint":
+        expected_timings.add("local_lookup")
+    elif mode not in {"busy", "store_pending"}:
+        expected_timings.update(("snapshot_inventory", "offload_lookup", "promotion_capacity"))
+    if disk_required:
+        expected_timings.add("without_disk_lookup")
+    assert set(timings) == expected_timings
+    assert all(
+        type(value) is float and 0 <= value <= timings["engine_total"]
+        for value in timings.values()
+    )
     assert matcher.manager is manager
     assert matcher._events_tracker is original_tracker
     assert not matcher._req_status
@@ -215,6 +235,7 @@ def test_preview_uses_scratch_cache_matcher_without_touching_scheduler(
             "status": "checked",
             "total_tokens": 26,
             "matched_tokens": matched,
+            "disk_saved_tokens": 4 if mode in {"disk", "evictable_other_chat", "ram_tail_and_disk"} else 0,
             "disk_restore_pending": disk_required,
         }
 

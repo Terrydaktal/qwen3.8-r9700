@@ -13,6 +13,8 @@ from types import ModuleType, SimpleNamespace
 
 import pytest
 
+from pi_client_paths import pi_client_root
+
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = ROOT / "experiments/radiance-public/radiance_fair_scheduler.py"
 CHAT_A = "a" * 64
@@ -65,6 +67,8 @@ def new_scheduler(module):
     instance.grace_status = None
     instance.priorities = module.AnswerPriorities()
     instance.priority_hold = None
+    instance.response_request = None
+    instance.pending_priority = 0
     instance.runner_state_slots = 2
     instance.bankless_finished = set()
     return instance
@@ -1796,7 +1800,7 @@ def test_stop_is_captured_before_free_but_published_after_final_round(
     assert "termination" not in native["recent"][0]
     assert "termination" not in exported["recent"][0]
     assert set(exported) == {"schema", "pid", "updated_at", "requests", "recent"}
-    parser = ROOT / "integrations/pi/qwen-radiance-scheduler-telemetry.mjs"
+    parser = pi_client_root() / "integrations/pi/qwen-radiance-scheduler-telemetry.mjs"
     code = """
         import {readFileSync} from 'node:fs';
         const {parseRequestPhases} = await import(process.argv[1]);
@@ -2007,7 +2011,7 @@ def test_response_end_diagnostics_do_not_hide_pi_round_and_acceptance(tmp_path, 
             "backend": {"scheduler": native_scheduler, "worker": public_worker_status(native_worker)},
         },
     }
-    parser = ROOT / "integrations/pi/qwen-radiance-scheduler-telemetry.mjs"
+    parser = pi_client_root() / "integrations/pi/qwen-radiance-scheduler-telemetry.mjs"
     code = """
         import {readFileSync} from 'node:fs';
         import assert from 'node:assert/strict';
@@ -2136,7 +2140,34 @@ def test_prefill_publishes_each_completed_chunk_without_claiming_scheduled_work(
         published = json.loads(phases_path.read_text())["requests"][0]
         assert published["computed_tokens"] == request.num_computed_tokens
         assert published["cached_tokens"] == 10000
+        assert published["prefill_started_ms"] == 100_000
         assert status_path.read_bytes() == previous_status
+
+
+def test_first_prefill_transition_survives_later_phases_and_stays_internal(tmp_path, monkeypatch):
+    from qwen_r9700_lab.radiance_cache_residency import public_request_phases
+
+    module = load_module(monkeypatch)
+    clock = [100.0]
+    monkeypatch.setattr(module.time, "monotonic", lambda: clock[0])
+    scheduler, request = phase_fixture(module, tmp_path)
+    phases = scheduler.request_phases
+    phases.set(request, "cache_restore")
+    clock[0] = 101.0
+    phases.set(request, "prefill")
+    clock[0] = 102.0
+    phases.set(request, "gpu_queue")
+    clock[0] = 103.0
+    phases.set(request, "prefill")
+    clock[0] = 104.0
+    phases.set(request, "generate")
+    assert phases.row(request)["prefill_started_ms"] == 101_000
+    phases.finish(request)
+    scheduler._publish_status(force=True)
+    published = json.loads(Path(scheduler.status_path + "-phases.json").read_text())
+    assert published["recent"][0]["prefill_started_ms"] == 101_000
+    assert published["recent"][0]["timings_ms"]["prefill"] == 2_000
+    assert "prefill_started_ms" not in public_request_phases(published)["recent"][0]
 
 
 def test_prefill_completion_hook_runs_before_phase_publication(tmp_path, monkeypatch):
@@ -2510,3 +2541,26 @@ def test_decode_transition_retires_only_observed_slow_queue_episodes(monkeypatch
     assert calls == ["sync", "sync"]
     assert module.after_forward_prepare(runner, step)
     assert calls == ["sync", "sync", "sync"]
+
+def test_scheduler_mamba_location_observes_allocated_blocks_across_aligned_boundary(monkeypatch):
+    module = load_module(monkeypatch)
+    req_id = "request"
+    group = SimpleNamespace(
+        mamba_cache_mode="align", block_size=1648,
+        req_to_blocks={req_id: [SimpleNamespace(block_id=n, is_null=False) for n in (73, 21)]},
+    )
+    manager = SimpleNamespace(coordinator=SimpleNamespace(
+        scheduler_block_size=1648, single_type_managers=[object(), group],
+    ))
+    for n, col, block in ((1648, 0, 73), (1649, 1, 21)):
+        assert module._scheduler_mamba_location(manager, req_id, n) == {
+            "scheduler_mamba_status": "complete", "scheduler_mamba_column": col,
+            "scheduler_mamba_blocks": [[1, block]],
+        }
+    assert module._scheduler_mamba_location(manager, "other", 1649) == {
+        "scheduler_mamba_status": "unavailable"
+    }
+    group.req_to_blocks[req_id][1].is_null = True
+    assert module._scheduler_mamba_location(manager, req_id, 1649) == {
+        "scheduler_mamba_status": "unavailable"
+    }

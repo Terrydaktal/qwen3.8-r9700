@@ -201,6 +201,63 @@ V028_TOOL_ARGUMENT_PREVIEW_SERVING = (
         "                    request_timeline.first_api_content(choice_data.delta)\n",
     ),
 )
+V028_QUERY_PREFILL_SERVING = (
+    (
+        "        num_cache_creation_tokens = None\n",
+        "        num_cache_creation_tokens = None\n"
+        "        query_prefill = None\n",
+    ),
+    (
+        "                    # Send first response for each request.n (index) with\n",
+        "                    if include_usage and self.enable_prompt_tokens_details and num_choices == 1:\n"
+        "                        query_prefill = request_timeline.query_prefill_breakdown(\n"
+        "                            num_prompt_tokens, num_cached_tokens\n"
+        "                        )\n"
+        "                    # Send first response for each request.n (index) with\n",
+    ),
+    (
+        "                        if include_continuous_usage or prefill_breakdown is not None:\n",
+        "                        if (\n"
+        "                            include_continuous_usage\n"
+        "                            or prefill_breakdown is not None\n"
+        "                            or query_prefill is not None\n"
+        "                        ):\n",
+    ),
+    (
+        "                        if prefill_breakdown is not None:\n"
+        "                            chunk.usage.prompt_tokens_details",
+        "                        if prefill_breakdown is not None or query_prefill is not None:\n"
+        "                            chunk.usage.prompt_tokens_details",
+    ),
+    (
+        "                            chunk.usage.qwen_tool_prefill = prefill_breakdown\n",
+        "                            if prefill_breakdown is not None:\n"
+        "                                chunk.usage.qwen_tool_prefill = prefill_breakdown\n"
+        "                            if query_prefill is not None:\n"
+        "                                chunk.usage.qwen_query_prefill = query_prefill\n",
+    ),
+    (
+        "                final_usage_chunk = ChatCompletionStreamResponse(\n",
+        "                if query_prefill is not None:\n"
+        "                    final_usage.qwen_query_prefill = query_prefill\n"
+        "                final_usage_chunk = ChatCompletionStreamResponse(\n",
+    ),
+)
+V028_TOOL_BATCH_START_SERVING = (
+    (
+        (
+            "                if generated_blocks is not None and generated_blocks.published:\n"
+            "                    final_usage.qwen_generated_blocks = generated_blocks.published\n"
+        ),
+        (
+            "                if generated_blocks is not None and generated_blocks.published:\n"
+            "                    final_usage.qwen_generated_blocks = generated_blocks.published\n"
+            "                    tool_batch_start = generated_blocks.tool_batch_start()\n"
+            "                    if tool_batch_start is not None:\n"
+            "                        final_usage.qwen_tool_batch_start = tool_batch_start\n"
+        ),
+    ),
+)
 V028_TOOL_ARGUMENT_PREVIEW_PARSER_SHA256 = (
     "ede5cb1195444f3a3e076adcd42a4a1504224c06a727ac25699a6009da95b49e"
 )
@@ -229,6 +286,41 @@ V028_GENERATED_BLOCK_PARSER = (
     "            generated_blocks.observe_events(self._qwen_generated_block_kind, events)\n",
 )
 HF_PREFIX_SHA256 = "b0e83d95fc0aca6e248e28aa727d795bd74da681296634b15a0a0cf68a9feb48"
+V028_BASE_RENDERER_SHA256 = (
+    "a358921359b241df2e5c08b547897b874a0eb5c73bc9051293bab800511aeedb"
+)
+V028_BASE_QUERY_ATTRIBUTION = (
+    TIMELINE_IMPORT,
+    (
+        "    def _tokenize_prompt(\n"
+        "        self,\n"
+        "        prompt: TextPrompt,\n"
+        "        params: TokenizeParams,\n"
+        "    ) -> TokensPrompt:\n",
+        "    def _tokenize_prompt(\n"
+        "        self,\n"
+        "        prompt: TextPrompt,\n"
+        "        params: TokenizeParams,\n"
+        "        query_attribution=None,\n"
+        "    ) -> TokensPrompt:\n",
+    ),
+    (
+        '        encoding = tokenizer(prompt["prompt"], **kwargs)\n',
+        '        encoding = tokenizer(prompt["prompt"], **kwargs)\n'
+        '        if query_attribution is not None:\n'
+        '            query_attribution(tokenizer, encoding)\n',
+    ),
+    *(
+        (
+            f"            prompt = {operation}(prompt, params)\n",
+            f"            prompt = {operation}(\n"
+            "                prompt, params,\n"
+            "                request_timeline.prepare_canonical_query_attribution(prompt),\n"
+            "            )\n",
+        )
+        for operation in ("self._tokenize_prompt", "await self._tokenize_prompt_async")
+    ),
+)
 HF_PREFIX_V1_HOOKS = (
     TIMELINE_IMPORT,
     (
@@ -464,6 +556,18 @@ CACHE_PREVIEW_CORE = (
     ),
 )
 
+ADMISSION_CORE = (
+    (
+        "    def execute_dummy_batch(self):\n",
+        "    def qwen_idle_for_handoff(self) -> bool:\n"
+        "        scheduler = self.scheduler\n"
+        "        return (not scheduler.has_requests()\n"
+        "                and not scheduler.priorities.remaining()\n"
+        "                and not scheduler.tool_handover.remaining())\n\n"
+        "    def execute_dummy_batch(self):\n",
+    ),
+)
+
 
 def apply_replacements(text, replacements):
     for old, new in replacements:
@@ -476,7 +580,7 @@ def apply_replacements(text, replacements):
 
 
 def tool_handover_core(text):
-    for old, new in reversed((*PRIORITY_CORE, *CACHE_PREVIEW_CORE)):
+    for old, new in reversed((*PRIORITY_CORE, *CACHE_PREVIEW_CORE, *ADMISSION_CORE)):
         if text.count(new) == 1:
             text = text.replace(new, old)
     for old, new in TOOL_HANDOVER_CORE:
@@ -488,7 +592,8 @@ def tool_handover_core(text):
     ):
         raise ValueError("tool handover engine source differs from the pinned runtime")
     return apply_replacements(
-        apply_replacements(text, TOOL_HANDOVER_CORE), (*PRIORITY_CORE, *CACHE_PREVIEW_CORE)
+        apply_replacements(text, TOOL_HANDOVER_CORE),
+        (*PRIORITY_CORE, *CACHE_PREVIEW_CORE, *ADMISSION_CORE),
     )
 
 
@@ -531,6 +636,8 @@ def stream_buffered_tool_usage(text: str) -> str:
         V028_GENERATED_BLOCK_SERVING
         + V028_GENERATED_BLOCK_STOPPED
         + V028_TOOL_ARGUMENT_PREVIEW_SERVING
+        + V028_QUERY_PREFILL_SERVING
+        + V028_TOOL_BATCH_START_SERVING
     )
     for old, new in reversed(block_hooks):
         if text.count(new) == 1:
@@ -631,6 +738,15 @@ def prefix_renderer(text: str) -> str:
     return result
 
 
+def base_query_attribution(text: str) -> str:
+    """Observe the stock tokenizer's existing cold BatchEncoding."""
+    for old, new in reversed(V028_BASE_QUERY_ATTRIBUTION):
+        text = text.replace(new, old)
+    if hashlib.sha256(text.encode()).hexdigest() != V028_BASE_RENDERER_SHA256:
+        raise ValueError("query attribution base renderer differs from the pinned runtime")
+    return apply_replacements(text, V028_BASE_QUERY_ATTRIBUTION)
+
+
 def retain_settled_mamba_tail(text: str) -> str:
     """Keep the finished snapshot's two settled states away from live-state reuse."""
     prefix, marker, body = text.partition("class MambaManager(")
@@ -685,19 +801,19 @@ def add_fair_runner_hooks(text: str) -> str:
     # patched runner is repaired too.
     prepare = re.compile(
         r"(?m)^(?P<indent> +)self\.kv_connector\.pre_forward\(scheduler_output\)\n"
+        r"(?:(?P=indent)from qwen_radiance_fair_scheduler import after_forward_prepare\n"
+        r"(?P=indent)after_forward_prepare\(self, scheduler_output(?:, batch_desc\.cg_mode)?\)\n)?"
     )
     if not prepare.search(text):
         raise ValueError("fair scheduler cache-prepare anchor changed")
 
     def add_prepare_hook(match):
         indent = match["indent"]
-        hook = (
+        return (
+            f"{indent}self.kv_connector.pre_forward(scheduler_output)\n"
             f"{indent}from qwen_radiance_fair_scheduler import after_forward_prepare\n"
-            f"{indent}after_forward_prepare(self, scheduler_output)\n"
+            f"{indent}after_forward_prepare(self, scheduler_output, batch_desc.cg_mode)\n"
         )
-        if text[match.end():].startswith(hook):
-            return match.group(0)
-        return match.group(0) + hook
 
     return prepare.sub(add_prepare_hook, text)
 
@@ -813,6 +929,9 @@ def transformed_sources(
     if "request_timeline.tool_argument_preview_usage(" in serving_text:
         parser = package_root / "vllm/parser/engine/parser_engine.py"
         parser_sources[parser] = observe_tool_argument_preview_parser(parser.read_text())
+    if "request_timeline.query_prefill_breakdown(" in serving_text:
+        base_renderer = package_root / "vllm/renderers/base.py"
+        parser_sources[base_renderer] = base_query_attribution(base_renderer.read_text())
     return {
         **parser_sources,
         scheduler: text,
@@ -828,6 +947,9 @@ def transformed_sources(
         package_root / "qwen_radiance_cache.py": cache_source.read_text(),
         package_root / "qwen_radiance_chat_tier.py": tier_source.read_text(),
         package_root / "qwen_radiance_fair_scheduler.py": fair_source.read_text(),
+        package_root / "qwen_chat_scheduling.py": cache_source.with_name(
+            "chat_scheduling.py"
+        ).read_text(),
         package_root / "qwen_radiance_memory.py": cache_source.with_name(
             "radiance_memory.py"
         ).read_text(),
@@ -836,6 +958,9 @@ def transformed_sources(
         ).read_text(),
         package_root / "qwen_radiance_request_timeline.py": cache_source.with_name(
             "radiance_request_timeline.py"
+        ).read_text(),
+        package_root / "qwen_radiance_admission.py": cache_source.with_name(
+            "radiance_admission.py"
         ).read_text(),
         package_root / "qwen_radiance_prefix_lineage.py": cache_source.with_name(
             "radiance_prefix_lineage.py"

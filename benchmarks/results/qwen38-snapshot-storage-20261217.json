@@ -1,0 +1,28 @@
+{
+  "host": "ai",
+  "qwen38_cache": "/mnt/ai-nvme/llm/qwen/cache/qwen3.8",
+  "qwen38_state": "/mnt/ai-nvme/llm/qwen/state/qwen3.8",
+  "qwen38_runtime": "/mnt/ai-nvme/llm/qwen/runtime/qwen3.8/releases/disk-preview-ba6bfca23e1f1b1d",
+  "qwen38_service": "/mnt/ai-nvme/llm/qwen/services/qwen3.8/releases/disk-preview-ba6bfca23e1f1b1d",
+  "qwen38_launcher_sha256": "a55fad583cd5ca814711ea6adbedaa2a20b8b8a6536301bf9987013f9090a6a2",
+  "qwen38_data_abi": "c950b8bd7955820b387d91f7d66d10749ce53dec3af78c5dc4c4b8fe751fda1d",
+  "qwen38_runtime_abi": "ba6bfca23e1f1b1dd8489f4c9f238d32738439f40b814045bbee513455f0e84d",
+  "release_verified": true,
+  "offline_deduplication": {
+    "namespaces": 8,
+    "identical_bytes_linked": 1183371003,
+    "remaining_duplicate_bytes": 0
+  },
+  "payload_verification": {
+    "checked": 1853,
+    "valid": 1853,
+    "invalid": 0,
+    "previous_incomplete_publication": {
+      "manifest_modified": "2026-12-15T13:38:46Z",
+      "reason": "request_or_write_failed",
+      "previous_head_tokens": 211471,
+      "valid_blocks": 267,
+      "expected_blocks": 267
+    }
+  }
+}

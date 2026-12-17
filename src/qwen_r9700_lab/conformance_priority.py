@@ -12,6 +12,7 @@ import threading
 import time
 import urllib.error
 from concurrent.futures import Future, ThreadPoolExecutor
+from uuid import uuid4
 
 from qwen_r9700_lab.diagnostic_contract import DiagnosticError, write_private
 
@@ -25,6 +26,8 @@ class PriorityLease:
         self.stop = threading.Event()
         self.sequence = self.pending = self.priority = 0
         self.active = self.touched = self.closed = False
+        self.client_id = uuid4().hex
+        self.answer = uuid4().hex
         self.failures = []
         self.confirmations = []
         self.heart = threading.Thread(target=self._heartbeats, daemon=True) if automatic else None
@@ -52,13 +55,18 @@ class PriorityLease:
         update = {
             "chat_id": self.chat["id"],
             "abi": self.abi,
-            "client": self.chat["id"][:32],
-            "answer": self.chat["id"][:32],
+            "client": self.client_id,
+            "answer": self.answer,
             "sequence": self.sequence,
             "priority": self.priority,
             "active": self.active,
         }
         return self.pool.submit(self._send, update, purpose, time.monotonic_ns())
+
+    def bind(self, body):
+        return {**body, "kv_transfer_params": {
+            **body["kv_transfer_params"], "qwen_request_nonce": uuid4().hex, "qwen_answer": self.answer,
+        }}
 
     def start(self, priority):
         with self.lock:

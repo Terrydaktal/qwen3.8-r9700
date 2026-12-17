@@ -23,6 +23,23 @@ import time
 import weakref
 
 try:
+    from qwen_chat_scheduling import (
+        AnswerPriorities as ChatAnswerPriorities,
+        ToolHandover as ChatToolHandover,
+        overdue_chats,
+        rank_ready_chats,
+    )
+except ModuleNotFoundError as error:
+    if error.name != "qwen_chat_scheduling":
+        raise
+    from qwen_r9700_lab.chat_scheduling import (
+        AnswerPriorities as ChatAnswerPriorities,
+        ToolHandover as ChatToolHandover,
+        overdue_chats,
+        rank_ready_chats,
+    )
+
+try:
     import qwen_radiance_cache_telemetry as cache_telemetry
 except ModuleNotFoundError as error:
     if error.name != "qwen_radiance_cache_telemetry":
@@ -45,7 +62,9 @@ except ModuleNotFoundError as error:
 STATUS = "/dev/shm/qwen-radiance-fair-public"
 HEX = re.compile(r"[0-9a-f]{64}\Z")
 HANDOVER_TOKEN = "qwen_tool_handover"
-OUTCOME_ACK_SECONDS = 0.25
+REQUEST_NONCE = "qwen_request_nonce"
+ANSWER_OWNER = "qwen_answer"
+OPAQUE_ID = re.compile(r"[0-9a-f]{32}")
 _outcome_tasks = set()
 _phase_scheduler = None
 PHASE_SCHEMA = "urn:qwen-r9700:request-phases:v2"
@@ -264,6 +283,7 @@ class RequestPhases:
                 "timings_ms": {},
                 "started": now,
                 "since": now,
+                "prefill_started_ms": now * 1000 if phase == "prefill" else None,
                 "first_token_ms": None,
                 "last_round_ms": None,
                 "last_acceptance_rate": None,
@@ -282,6 +302,8 @@ class RequestPhases:
         row["timings_ms"][row["phase"]] = row["timings_ms"].get(row["phase"], 0) + elapsed
         row.update(phase=phase, blocker=blocker, since=now)
         self._timeline(request, "phase_enter_" + phase, now, now)
+        if phase == "prefill" and row["prefill_started_ms"] is None:
+            row["prefill_started_ms"] = now * 1000
         if phase == "generate" and row["first_token_ms"] is None:
             row["first_token_ms"] = max(0, (now - row["started"]) * 1000)
             self._timeline(request, "scheduler_first_output", now, now)
@@ -405,6 +427,7 @@ class RequestPhases:
             "local_response_end_tokens": getattr(request, "qwen_response_end_local", 0),
             "elapsed_ms": round(max(0, (now - value["started"]) * 1000), 3),
             "phase_elapsed_ms": round(elapsed, 3),
+            "prefill_started_ms": value["prefill_started_ms"],
             "first_token_ms": value["first_token_ms"],
             "last_round_ms": (
                 round(value["last_round_ms"], 3)
@@ -652,7 +675,38 @@ def _sync_decode_transition(runner, scheduler_output, metadata):
     return False
 
 
-def after_forward_prepare(runner, scheduler_output):
+def _scheduler_mamba_location(manager, request_id, scheduled_end):
+    """Host allocator's running-column mapping, independent of the worker's GPU index."""
+    try:
+        groups = manager.coordinator.single_type_managers
+        block_size = manager.coordinator.scheduler_block_size
+        if type(scheduled_end) is not int or scheduled_end <= 0 or block_size <= 0:
+            return {"scheduler_mamba_status": "unavailable"}
+        column = (scheduled_end - 1) // block_size
+        blocks = []
+        for group_id, group in enumerate(groups):
+            if not hasattr(group, "mamba_cache_mode"):
+                continue
+            if group.mamba_cache_mode != "align" or group.block_size != block_size:
+                return {"scheduler_mamba_status": "unavailable"}
+            block = group.req_to_blocks.get(request_id, ())[column]
+            if block.is_null or type(block.block_id) is not int or block.block_id < 0:
+                return {"scheduler_mamba_status": "unavailable"}
+            blocks.append([group_id, block.block_id])
+        if not blocks:
+            return {"scheduler_mamba_status": "not_applicable"}
+        if len(blocks) <= 16:
+            return {
+                "scheduler_mamba_status": "complete",
+                "scheduler_mamba_column": column,
+                "scheduler_mamba_blocks": blocks,
+            }
+    except (AttributeError, IndexError, KeyError, TypeError, ValueError):
+        pass
+    return {"scheduler_mamba_status": "unavailable"}
+
+
+def after_forward_prepare(runner, scheduler_output, graph_mode=None):
     """Fence the first decode after all cache/mamba preparation has run."""
     metadata = scheduler_output.qwen_fair
     if metadata is None or metadata.get("barrier"):
@@ -664,6 +718,7 @@ def after_forward_prepare(runner, scheduler_output):
         return False
     if total <= 0 or total > DECODE_SYNC_MAX_SCHEDULED_TOKENS:
         return False
+    cache_telemetry.record_execution_path(runner, scheduler_output, graph_mode)
     bank = metadata.get("bank")
     key = metadata.get("decode_sync_key") or bank
     if key is None or getattr(runner, "_qwen_decode_prepared_key", None) == key:
@@ -740,57 +795,36 @@ def report_tool_handover(engine_client, request, is_tool):
     task.add_done_callback(_outcome_tasks.discard)
 
 
-class ToolHandover:
-    """One response's outcome; no generated text, tool arguments, or tool results."""
+class ToolHandover(ChatToolHandover):
+    """Translate vLLM request lifecycle events into chat policy inputs."""
 
     def __init__(self, grace_seconds=2.0):
-        if not 0 <= grace_seconds <= 5:
-            raise ValueError("invalid tool handover grace")
-        self.grace_seconds = grace_seconds
+        super().__init__(grace_seconds)
         self.request = None
-        self.token = None
-        self.finished_at = None
-        self.is_tool = None
 
     def select(self, request):
         if request is self.request:
             return
         self.request = request
         params = getattr(request, "kv_transfer_params", None) or {}
-        token = params.get(HANDOVER_TOKEN)
-        self.token = (
-            token if isinstance(token, str) and re.fullmatch(r"[0-9a-f]{32}", token) else None
-        )
-        self.finished_at = None
-        self.is_tool = None
+        super().select(params.get(HANDOVER_TOKEN))
 
     def finish(self):
-        if self.request is not None and self.request.is_finished() and self.finished_at is None:
-            self.finished_at = time.monotonic()
+        if self.request is not None and self.request.is_finished():
+            super().finish()
 
     def acknowledge(self, token, is_tool):
-        if self.token is None or token != self.token or type(is_tool) is not bool:
-            return False
-        self.finish()
-        # Late or duplicate acknowledgements cannot renew the two-second window.
-        if self.is_tool is None:
-            self.is_tool = is_tool
-        return True
+        finished = self.request is not None and self.request.is_finished()
+        return super().acknowledge(token, is_tool, finished=finished)
 
     def remaining(self):
         self.finish()
-        if (
-            self.token is None
-            or self.finished_at is None
-            or self.request.status.name != "FINISHED_STOPPED"
-            or self.is_tool is False
-            or self.grace_seconds == 0
-        ):
-            return 0.0
-        # Anchor grace to the completed response, never the acknowledgement's
-        # processing time: pending connector work can delay local IPC handling.
-        deadline = self.finished_at + (self.grace_seconds if self.is_tool else OUTCOME_ACK_SECONDS)
-        return max(0.0, deadline - time.monotonic())
+        stopped = (
+            self.token is not None
+            and self.finished_at is not None
+            and self.request.status.name == "FINISHED_STOPPED"
+        )
+        return super().remaining(stopped=stopped)
 
 
 def bank_key(request):
@@ -998,60 +1032,31 @@ class CacheBanks:
         return getattr(manager, name)
 
 
-class AnswerPriorities:
-    """CPU-only, leased answer ownership. Priority never changes model/cache state."""
+def request_answer(request):
+    params = getattr(request, "kv_transfer_params", None) or {}
+    chat = params.get("qwen_chat")
+    if not isinstance(chat, dict) or not HEX.fullmatch(str(chat.get("id", ""))):
+        return None
+    nonce, answer = params.get(REQUEST_NONCE), params.get(ANSWER_OWNER)
+    if all(isinstance(value, str) and OPAQUE_ID.fullmatch(value) for value in (nonce, answer)):
+        return answer
 
-    lease_seconds = 60.0
 
-    def __init__(self):
-        self.chats = {}
+class AnswerPriorities(ChatAnswerPriorities):
+    """Keep cache generation and answer ownership independent."""
 
-    @staticmethod
-    def validate(value):
-        if not isinstance(value, dict) or set(value) != {
-            "chat_id",
-            "client",
-            "answer",
-            "sequence",
-            "priority",
-            "active",
-        }:
-            raise ValueError("invalid priority control fields")
-        if not isinstance(value["chat_id"], str) or not HEX.fullmatch(value["chat_id"]):
-            raise ValueError("invalid priority chat identity")
-        for field in ("client", "answer"):
-            if not isinstance(value[field], str) or not re.fullmatch(r"[0-9a-f]{32}", value[field]):
-                raise ValueError("invalid priority owner identity")
-        if type(value["sequence"]) is not int or not 0 < value["sequence"] < 2**53:
-            raise ValueError("invalid priority sequence")
-        if type(value["priority"]) is not int or value["priority"] not in (0, 1, 2):
-            raise ValueError("priority must be 0, 1 or 2")
-        if type(value["active"]) is not bool:
-            raise ValueError("invalid answer activity")
+    owner_conflict_error = "this chat has an active answer in another Pi window"
 
-    def update(self, value):
-        self.validate(value)
-        now = time.monotonic()
-        old = self.chats.get(value["chat_id"])
-        if old is not None:
-            if old["client"] == value["client"]:
-                if value["sequence"] <= old["sequence"]:
-                    if all(old[k] == v for k, v in value.items()):
-                        return {"applied": True, "priority": old["priority"]}
-                    raise ValueError("stale priority update")
-            elif old["active"] and old["expires"] > now:
-                raise ValueError("this chat has an active answer in another Pi window")
-        # Retain recent sequence tombstones so delayed start/heartbeat messages
-        # cannot resurrect a released answer. Bound idle bookkeeping.
-        self.chats = {k: v for k, v in self.chats.items() if v["expires"] + 3600 > now}
-        if value["chat_id"] not in self.chats and len(self.chats) >= 4096:
-            raise ValueError("priority registry is full")
-        self.chats[value["chat_id"]] = {**value, "expires": now + self.lease_seconds}
-        return {"applied": True, "priority": value["priority"]}
+    def level(self, request):
+        answer = request_answer(request)
+        if answer is None:
+            return 0
+        return super().level(request.kv_transfer_params["qwen_chat"]["id"], answer)
 
-    def level(self, key):
-        row = self.chats.get(key.split(":", 1)[0]) if key else None
-        return row["priority"] if row and row["active"] and row["expires"] > time.monotonic() else 0
+    def cancel_request(self, request):
+        answer = request_answer(request)
+        if answer is not None:
+            self.cancel(request.kv_transfer_params["qwen_chat"]["id"], answer)
 
 
 class FairScheduler(Scheduler):
@@ -1128,6 +1133,8 @@ class FairScheduler(Scheduler):
         self.priority_hold = None
         self.pending_switch = None
         self.pending_discard = False
+        self.pending_priority = 0
+        self.pending_previous_request = None
         self.drop_banks = []
         self.last_status = 0.0
         self.switch_count = 0
@@ -1282,6 +1289,8 @@ class FairScheduler(Scheduler):
         phases = getattr(self, "request_phases", None)
         if phases is not None:
             phases.capture_stop(request)
+        if request.status.name == "FINISHED_ABORTED":
+            self.priorities.cancel_request(request)
         # Called after acceptance and stop trimming, before allocator free.
         # Cancellation has no completed-step record and never publishes an end.
         step = getattr(self, "_response_end_steps", {}).get(request.request_id)
@@ -1303,14 +1312,14 @@ class FairScheduler(Scheduler):
             if request.is_finished():
                 continue
             key = self._key(request)
-            if getattr(self, "priority_hold", None) is not None and key != self.banks.active:
+            if getattr(self, "priority_hold", None) is not None and request is not selected:
                 self._phase(request, "priority_wait", bank_identity(self.banks.active))
-            elif self.grace_status is not None and key != self.banks.active:
+            elif self.grace_status is not None and request is not selected:
                 self._phase(request, "tool_grace", bank_identity(self.banks.active))
             elif (
                 key != self.banks.active
                 and self.pending_switch is None
-                and self.priorities.level(key) == 2 > self.priorities.level(self.banks.active)
+                and self.priorities.level(request) == 2 > self.priorities.level(self.response_request)
             ):
                 self._phase(request, "priority_preempt", bank_identity(self.banks.active))
             elif selected is not None and request is not selected:
@@ -1323,7 +1332,7 @@ class FairScheduler(Scheduler):
                 self._phase(request, "cache_restore")
 
     def _key(self, request):
-        rid = request if isinstance(request, str) else request.request_id
+        rid = request if isinstance(request, str) else getattr(request, "request_id", None)
         return self.banks.owners.get(rid)
 
     def _busy_banks(self):
@@ -1376,16 +1385,23 @@ class FairScheduler(Scheduler):
         active = self.banks.active
         self.grace_status = None
         self.priority_hold = None
+        self.tool_continuation = None
         self.parked = {k: r for k, r in self.parked.items() if not r.is_finished()}
         waiting = [*self.waiting, *self.skipped_waiting]
-        contenders = {self._key(r) for r in waiting} | set(self.parked)
-        contenders.discard(None)
-        others = {k for k in contenders if k != active and not supersedes(k, active)}
-        level = self.priorities.level(active)
+        preferred = {}
+        for request in waiting:
+            key = self._key(request)
+            if key is not None and (key not in preferred or
+                    self.priorities.level(request) > self.priorities.level(preferred[key])):
+                preferred[key] = request
+        preferred.update(self.parked)
+        others = {k for k in preferred if k != active and not supersedes(k, active)}
+        active_request = self.running[0] if self.running else self.response_request
+        level = self.priorities.level(active_request) if self._key(active_request) == active else 0
         # Priority 2 alone can interrupt a lower-priority response. Synchronous
         # scheduling has consumed the previous output before this decision. Do
         # not swap a bank with a still-pending connector receive or GPU step.
-        urgent = {k for k in others if self.priorities.level(k) == 2 > level}
+        urgent = {k for k in others if self.priorities.level(preferred[k]) == 2 > level}
         safe = bool(urgent) and not any(
             getattr(r, "num_in_flight_tokens", 0) or r.status.name == "WAITING_FOR_REMOTE_KVS"
             for r in (*self.running, *waiting)
@@ -1398,12 +1414,10 @@ class FairScheduler(Scheduler):
                 and (key in self.parked or slots < self.runner_state_slots)
                 and self._make_room(key)
             ):
-                self.response_request = next(
-                    (r for r in waiting if self._key(r) == key), self.parked.get(key)
-                )
+                self.response_request = preferred[key]
                 self.tool_handover.select(self.response_request)
                 return key
-        if level and all(self.priorities.level(k) < level for k in others):
+        if level and all(self.priorities.level(preferred[k]) < level for k in others):
             self.priority_hold = {**bank_identity(active), "priority": level}
         # Silence, a decode-step boundary, and elapsed wall time are not tool
         # execution boundaries. Keep the whole response on its current GPU bank.
@@ -1422,33 +1436,37 @@ class FairScheduler(Scheduler):
         for request in waiting:
             key = self._key(request)
             oldest[key] = min(oldest.get(key, now), self.queued_at[request.request_id])
-        overdue = {
-            key for key, since in oldest.items() if now - since >= self.max_tool_deferral_seconds
-        }
+        overdue = overdue_chats(oldest, now=now, max_wait_seconds=self.max_tool_deferral_seconds)
         if self.priority_hold is not None:
             # A committed compaction keeps the answer's priority but replaces
             # its bank generation. Holding the predecessor here would deadlock
             # the first request after compaction.
-            for key in sorted(k for k in contenders if supersedes(k, active)):
+            for key in sorted(k for k in preferred if supersedes(k, active) and
+                              self.priorities.level(preferred[k]) == level):
                 if self._make_room(key):
-                    self.response_request = next(r for r in waiting if self._key(r) == key)
+                    self.response_request = preferred[key]
                     self.tool_handover.select(self.response_request)
                     self.priority_hold = None
                     return key
             # The client is executing tools (possibly with no backend request).
             # Keep the bank and drain cleanup; admit its next tool continuation.
-            self.response_request = next((r for r in waiting if self._key(r) == active), None)
-            self.tool_handover.select(self.response_request)
+            continuation = preferred.get(active)
+            if self.priorities.level(continuation) == level:
+                self.response_request = continuation
+                self.tool_handover.select(continuation)
             return active
         self.tool_handover.select(self.response_request)
         remaining = self.tool_handover.remaining()
-        higher = any(self.priorities.level(k) > level for k in others)
+        higher = any(self.priorities.level(preferred[k]) > level for k in others)
         if remaining > 0 and not higher and not overdue - {active}:
-            continuation = next((r for r in waiting if self._key(r) == active), None)
+            answer = request_answer(active_request)
+            continuation = next((r for r in waiting if self._key(r) == active and
+                                 request_answer(r) == answer), None)
             if self.tool_handover.is_tool and continuation is not None:
                 # Tool result returned during grace. No barrier or RAM copy has
                 # started, so continue on the already-resident GPU bank.
                 self.response_request = continuation
+                self.tool_continuation = continuation
                 self.tool_handover.select(continuation)
             else:
                 self.grace_status = {
@@ -1467,33 +1485,37 @@ class FairScheduler(Scheduler):
             for r in waiting
         ):
             return active
-        candidates = {self._key(r) for r in waiting} | set(self.parked)
+        candidates = set(preferred)
         candidates.update(self._key(rid) for rid in self.finished_req_ids)
         candidates.discard(None)
         if not candidates:
             return active
-        for key in sorted(
+        for key in rank_ready_chats(
             candidates,
-            key=lambda k: (
-                -self.priorities.level(k),
-                k not in overdue,
-                oldest[k] if k in overdue else self.last_served.get(k, 0),
-                k == active,
-                k,
-            ),
+            active=active,
+            priority=lambda key: self.priorities.level(preferred.get(key)),
+            overdue=overdue,
+            oldest_wait=oldest,
+            last_served=self.last_served,
         ):
             if self._make_room(key):
-                self.response_request = next(
-                    (r for r in waiting if self._key(r) == key), self.parked.get(key)
-                )
+                self.response_request = preferred.get(key)
                 self.tool_handover.select(self.response_request)
                 return key
         return active
 
     def _parent_step(self, throttle_prefills=False, *, barrier=False):
         active = self.banks.active
-        held_waiting = [r for r in self.waiting if self._key(r) != active]
-        held_skipped = [r for r in self.skipped_waiting if self._key(r) != active]
+        selected = self.response_request
+        restrict = (self.priority_hold is not None or self.grace_status is not None or
+                    getattr(self, "tool_continuation", None) is not None or
+                    self.priorities.level(selected) > 0)
+
+        def held(request):
+            return self._key(request) != active or (restrict and request is not selected)
+
+        held_waiting = [r for r in self.waiting if held(r)]
+        held_skipped = [r for r in self.skipped_waiting if held(r)]
         held_finished = {
             rid for rid in self.finished_req_ids
             if self._key(rid) != active and rid not in self.bankless_finished
@@ -1522,6 +1544,20 @@ class FairScheduler(Scheduler):
         return output
 
     def schedule(self, throttle_prefills: bool = False):
+        if self.pending_switch is not None and self.pending_priority:
+            selected = self.response_request
+            if selected.is_finished() or self.priorities.level(selected) < self.pending_priority:
+                # The barrier completed without touching the active bank. A
+                # cancelled request or revoked lease cannot admit its peers
+                # ahead of the response that was parked to make room.
+                self.pending_switch = None
+                self.pending_discard = False
+                previous = self.parked.pop(self.banks.active, None)
+                if previous is not None and not previous.is_finished():
+                    self.running.append(previous)
+                self.response_request = self.pending_previous_request
+                self.tool_handover.select(self.response_request)
+        self.pending_previous_request = None
         if self.pending_switch is not None:
             if self.running:
                 raise RuntimeError("cannot hand over the GPU before the current response finishes")
@@ -1552,14 +1588,13 @@ class FairScheduler(Scheduler):
             output = self._parent_step(throttle_prefills)
             output.qwen_fair = metadata
         else:
+            previous_request = self.response_request
             target = self._choose()
             if target is not None and self.banks.active is None:
                 self.banks.activate(target)
             if target != self.banks.active:
                 if self.running:
-                    if self.priorities.level(target) != 2 or self.priorities.level(
-                        target
-                    ) <= self.priorities.level(self.banks.active):
+                    if not self.priorities.level(self.response_request) == 2 > self.priorities.level(self.running[0]):
                         raise RuntimeError("only higher priority 2 may interrupt a response")
                     if len(self.running) != 1 or self.banks.active in self.parked:
                         raise RuntimeError("invalid parked GPU request ownership")
@@ -1570,6 +1605,8 @@ class FairScheduler(Scheduler):
                 # The zero-token frame drains the old bank's final store jobs
                 # before any GPU bytes are overwritten by the next bank.
                 self.pending_switch = target
+                self.pending_priority = self.priorities.level(self.response_request)
+                self.pending_previous_request = previous_request
                 self.pending_discard = self.banks.active in self.drop_banks or supersedes(
                     target, self.banks.active
                 )
@@ -1583,6 +1620,20 @@ class FairScheduler(Scheduler):
                 output = self._parent_step(throttle_prefills)
                 output.qwen_fair = metadata
         self._bind_timing_context(output, metadata)
+        context = metadata.get("cache_timing_context")
+        scheduled = getattr(output, "num_scheduled_tokens", {})
+        if (
+            context and cache_telemetry.generation_timings_enabled()
+            and len(scheduled) == 1
+            and 0 < getattr(output, "total_num_scheduled_tokens", 0) <= DECODE_SYNC_MAX_SCHEDULED_TOKENS
+        ):
+            # The parent already allocated this frame and advanced the owning request.
+            # Read its CPU block table, without touching the worker's GPU-resident state.
+            request_id = next(iter(scheduled))
+            metadata["scheduler_mamba"] = _scheduler_mamba_location(
+                self.banks.managers.get(self.banks.active), request_id,
+                getattr(self.requests.get(request_id), "num_computed_tokens", None),
+            )
         if self.running:
             # Use the request actually admitted by vLLM (it may skip a blocked
             # request in the same chat). A cache swap or cleanup-only frame is
@@ -1845,7 +1896,11 @@ class FairScheduler(Scheduler):
         return self.tool_handover.acknowledge(token, is_tool)
 
     def answer_priority(self, value):
-        result = self.priorities.update(value)
+        try:
+            result = self.priorities.update(value)
+        except ValueError as error:
+            # Utility IPC discards exception types between the engine and API.
+            return {"applied": False, "error": str(error)}
         self._publish_status(force=True)
         return result
 
@@ -1920,11 +1975,13 @@ class FairScheduler(Scheduler):
         self.last_status = now
         self._last_status_signature = signature
         published_at = time.time()
+        answer_lease_seconds = self.priorities.remaining() if hasattr(self, "priorities") else 0
         write_status(
             self.status_path + "-scheduler.json",
             {
                 "pid": os.getpid(),
                 "updated_at": published_at,
+                "answer_lease_until": published_at + answer_lease_seconds,
                 "quantum_seconds": self.quantum,
                 "switches": self.switch_count,
                 **({"cache_preview_instance": self.cache_preview_instance,

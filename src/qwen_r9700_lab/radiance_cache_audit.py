@@ -651,6 +651,7 @@ def drive_health(cache_root):
             available=True,
             device=device,
             model=disks[0].get("model", "").strip(),
+            host_read_bytes_since_boot=int(counters[2]) * 512,
             host_written_bytes_since_boot=int(counters[6]) * 512,
             uptime_seconds=uptime,
             boot_id=Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
@@ -686,6 +687,7 @@ def drive_health(cache_root):
                     "updated_at_unix": updated,
                     "age_seconds": max(0, time.time() - updated) if updated else None,
                     "percentage_used": attributes.get("percent_used", {}).get("data"),
+                    "lifetime_host_read_bytes": attributes.get("total_data_read", {}).get("data"),
                     "lifetime_host_written_bytes": attributes.get("total_data_written", {}).get(
                         "data"
                     ),
@@ -701,12 +703,14 @@ def drive_health(cache_root):
             )
             smart = json.loads(proc.stdout).get("nvme_smart_health_information_log", {})
             if smart:
+                reads = smart.get("data_units_read")
                 units = smart.get("data_units_written")
                 result["smart"] = {
                     "available": True,
                     "source": "smartctl",
                     "age_seconds": 0,
                     "percentage_used": smart.get("percentage_used"),
+                    "lifetime_host_read_bytes": reads * 512_000 if isinstance(reads, int) else None,
                     "lifetime_host_written_bytes": units * 512_000
                     if isinstance(units, int)
                     else None,
@@ -987,7 +991,9 @@ def lifetime_traffic(root, problems):
             for value in epochs.values():
                 remember(key, value)
             return
-        values = {name: counters.get(name, 0) for name in ("written_file_bytes", "written_blocks")}
+        values = {name: counters.get(name, 0) for name in (
+            "written_file_bytes", "written_blocks", "read_file_bytes", "read_blocks"
+        )}
         if any(type(value) is not int or value < 0 for value in values.values()):
             raise ValueError("invalid traffic counter values")
         since = counters.get("since")
@@ -1024,7 +1030,8 @@ def lifetime_traffic(root, problems):
         result["complete"] = False
         problems.append(issue("TRAFFIC_HISTORY_UNREADABLE", "Archived write history is unreadable; total is incomplete", path=ledger_path))
 
-    snapshots = root / "snapshots"
+    snapshots = (Path("/mnt/ai-nvme/llm/qwen/snapshots/qwen3.8")
+                 if root == Path("/mnt/ai-nvme/llm/qwen/state/qwen3.8") else root / "snapshots")
     if snapshots.exists():
         real_directory(snapshots)
         for namespace in sorted(snapshots.iterdir()):
@@ -1063,6 +1070,10 @@ def lifetime_traffic(root, problems):
     deleted = {key for key in records if key[0] not in live}
     starts = [row["since"] for row in records.values() if row.get("since")]
     result.update(
+        read_file_bytes=sum(row["read_file_bytes"] for row in records.values()),
+        read_blocks=sum(row["read_blocks"] for row in records.values()),
+        deleted_read_file_bytes=sum(records[key]["read_file_bytes"] for key in deleted),
+        deleted_read_blocks=sum(records[key]["read_blocks"] for key in deleted),
         written_file_bytes=sum(row["written_file_bytes"] for row in records.values()),
         written_blocks=sum(row["written_blocks"] for row in records.values()),
         deleted_written_file_bytes=sum(records[key]["written_file_bytes"] for key in deleted),
@@ -1073,6 +1084,17 @@ def lifetime_traffic(root, problems):
     return result
 
 
+def deployed_contract(root):
+    try:
+        registry, _ = read_json((Path.home() / ".config/aimgr/registry.json").resolve())
+        contract = registry["contract"]
+        if Path(contract["cache_root"]) == root and ID.fullmatch(contract["data_abi"]):
+            return {"expected_abi": contract["data_abi"], "model": registry["workers"]["qwen38"]["model"]}
+    except (OSError, KeyError, TypeError, ValueError):
+        pass
+    return {}
+
+
 def scan(cache_root, *, abi=None, stale_after=300, verify=False):
     root = Path(cache_root).expanduser().absolute()
     real_directory(root)
@@ -1081,6 +1103,7 @@ def scan(cache_root, *, abi=None, stale_after=300, verify=False):
     output = {
         "schema": "qwen-radiance-cache-inspection-v1",
         "cache_root": str(root),
+        **deployed_contract(root),
         "scanned_at": datetime.now(UTC).isoformat(),
         "chats": [],
         "issues": [],
@@ -1093,7 +1116,8 @@ def scan(cache_root, *, abi=None, stale_after=300, verify=False):
         "scheduler": fair_scheduler_status(),
     }
     problems = output["issues"]
-    snapshots = root / "snapshots"
+    snapshots = (Path("/mnt/ai-nvme/llm/qwen/snapshots/qwen3.8")
+                 if root == Path("/mnt/ai-nvme/llm/qwen/state/qwen3.8") else root / "snapshots")
     if snapshots.exists() or snapshots.is_symlink():
         real_directory(snapshots)
         roots = [snapshots / abi] if abi else sorted(snapshots.iterdir())
@@ -1271,6 +1295,8 @@ def scan(cache_root, *, abi=None, stale_after=300, verify=False):
     output["io"] = {
         "tracked_chats": len(tracked),
         "untracked_chats": len(output["chats"]) - len(tracked),
+        "read_file_bytes": sum(item.get("read_file_bytes", 0) for item in tracked),
+        "read_blocks": sum(item.get("read_blocks", 0) for item in tracked),
         "written_file_bytes": sum(item.get("written_file_bytes", 0) for item in tracked),
         "written_blocks": sum(item.get("written_blocks", 0) for item in tracked),
         "lifetime": lifetime_traffic(root, problems),

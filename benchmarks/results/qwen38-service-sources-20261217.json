@@ -1,0 +1,14 @@
+{
+  "service": "/mnt/ai-nvme/llm/qwen/services/qwen3.8/releases/disk-preview-ba6bfca23e1f1b1d",
+  "runtime_abi": "ba6bfca23e1f1b1dd8489f4c9f238d32738439f40b814045bbee513455f0e84d",
+  "installed_source_hashes": {
+    "speed_candidate_worker.py": "5558b139f33bdbae1539f06272be39fd8dee2abf80a3d76fbf1fbb21fcfda3fc",
+    "radiance_fair_scheduler.py": "757a3b265a7797f0238259e8b46db7991ab01f015f5a27d5904dc6a097817389",
+    "radiance_response_end.py": "d58e738732a78ce972b15f3de410a8efaf9db247df6c11e90daf6aba98ca6e81",
+    "radiance_response_offload.py": "65ab150edf6d532e671121dbb53f9162f7410fdeca9524d7a3b872f8c1900e9d",
+    "radiance_chat_tier.py": "457958529a915a6b3bc392e5ec245f5d54752d5cea0d3a820f0e52aaa08e4adb",
+    "radiance_cache.py": "264462ae9b218585fe393f26fe37755bfd2f34942bbea212ba7d13a512148e53"
+  },
+  "earlier_smoke": "benchmarks/results/sampled-output-copy-stream-deployment-20261201.json",
+  "earlier_smoke_sha256": "0c6b0d89414a01832494bf6f66a696bee620cdc239a73eaa38c9d1f40c2ab0cf"
+}
