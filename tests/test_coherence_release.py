@@ -89,6 +89,49 @@ def test_dry_run_keeps_compiled_profile_and_correct_mounts(tmp_path, head):
     )
 
 
+@pytest.mark.parametrize(
+    ("flags", "tool_parser", "reasoning_parser", "tool_format"),
+    [
+        ([], "qwen3_xml", "qwen3", "xml"),
+        (["--experimental-tool-json"], "radiance_json", "qwen3", "json"),
+        (
+            ["--compact-tool-json"],
+            "radiance_compact_json",
+            "radiance_compact_json",
+            "json",
+        ),
+    ],
+)
+def test_serving_tool_parser_matches_template(
+    flags, tool_parser, reasoning_parser, tool_format, capsys
+):
+    args = ["serve", "--dry-run", "--model", "/target", "--draft", "/draft", *flags]
+    assert cli.main(args) == 0
+    command = shlex.split(capsys.readouterr().out)
+    assert command[command.index("--tool-call-parser") + 1] == tool_parser
+    assert command[command.index("--reasoning-parser") + 1] == reasoning_parser
+    assert json.loads(command[command.index("--default-chat-template-kwargs") + 1]) == {
+        "reasoning_effort": "xhigh",
+        "tool_call_format": tool_format,
+    }
+    if flags:
+        plugin = command[command.index("--tool-parser-plugin") + 1]
+        assert plugin == f"/patches/{tool_parser}_tool_parser.py"
+        assert f"runtime/radiance/{Path(plugin).name}" in cli.release()["patch_files"]
+    else:
+        assert "--tool-parser-plugin" not in command
+    if reasoning_parser == "radiance_compact_json":
+        plugin = command[command.index("--reasoning-parser-plugin") + 1]
+        assert plugin == "/patches/radiance_compact_json_reasoning.py"
+        assert f"runtime/radiance/{Path(plugin).name}" in cli.release()["patch_files"]
+        assert any(
+            mount.endswith(":/opt/vllm/lib/python3.12/site-packages/radiance_json_tool_parser.py:ro")
+            for mount in command
+        )
+    else:
+        assert "--reasoning-parser-plugin" not in command
+
+
 def test_host_embedding_uses_its_own_worker_cache_and_state(
     tmp_path, capsys, monkeypatch
 ):
@@ -247,7 +290,7 @@ def test_followup_performance_flags_bind_to_isolated_worker(tmp_path, capsys):
         if isinstance(binding, dict):
             for source in binding["sources"]:
                 assert (
-                    f"{cli.RUNTIME / source}:/opt/vllm/lib/python3.12/site-packages/{source}:ro"
+                    f"{cli.EXPERIMENTS / source}:/opt/vllm/lib/python3.12/site-packages/{source}:ro"
                     in command
                 )
     assert not state.exists()
@@ -433,11 +476,25 @@ def test_full_head_dry_run_disables_approximate_target_selection(tmp_path):
     assert "RADIANCE_VERIFY_HEAD=1" not in command
 
 
+def test_serving_sources_move_without_changing_portable_snapshot_identity(monkeypatch):
+    release = cli.release()
+    serving_names = [name for name in release["patch_files"] if name.startswith("experiments/")]
+    assert serving_names
+    for name in serving_names:
+        source = cli.integration_source(name)
+        assert source.is_relative_to(cli.RUNTIME)
+        assert source.is_file() and not source.is_symlink()
+        assert (ROOT / name).resolve() == source
+    moved_identity = cli.snapshot_identity(release)
+    monkeypatch.setattr(cli, "integration_source", lambda name: ROOT / name)
+    assert cli.snapshot_identity(release) == moved_identity
+
+
 def test_release_integration_manifest_covers_current_source():
     spec = cli.release()
     assert set(spec["patch_files"]) == set(spec["integration_sha256"])
     assert all(
-        cli.digest(ROOT / name) == expected
+        cli.digest(cli.integration_source(name)) == expected
         for name, expected in spec["integration_sha256"].items()
     )
 

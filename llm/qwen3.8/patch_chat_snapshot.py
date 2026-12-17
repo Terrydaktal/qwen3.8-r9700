@@ -11,6 +11,7 @@ V028_STREAMING_CHAT_SHA256 = "a2440b6b76ad87de86bcf6fc7061ad5d02ab67c1c3c89ca7de
 V028_ENGINE_CORE_SHA256 = "f4b1e07b6d91fac1549bc74a5c804e5a88793d663b5dc045c9e455db6550f5ad"
 V028_GPU_WORKER_SHA256 = "5e8faf3e00649289c81c2917dd4557a80b0b351c33295d8e0c4b204a304e6552"
 V028_STREAMING_PARSER_SHA256 = "d00aba98ad26a2593e022a1faf5d048348d892822f75be40d19cf1dd522570f2"
+CORRECTED_STREAMING_PARSER_SHA256 = "2968f7bd2f0d6f76ef8c27bc784fb1111f2e3d93f07491b7861a6e0010589264"
 ASYNC_LLM_SHA256 = "bceed0b3f5f0c834fef79525f2462a092f082390f0070526280abc95945837dd"
 TIMELINE_IMPORT = (
     "logger = init_logger(__name__)\n",
@@ -679,7 +680,11 @@ def observe_generated_block_parser(text: str) -> str:
     """Read the semantic events the pinned parser already produces."""
     old, new = V028_GENERATED_BLOCK_PARSER
     original = text.replace(new, old) if text.count(new) == 1 else text
-    if hashlib.sha256(original.encode()).hexdigest() != V028_STREAMING_PARSER_SHA256:
+    # The upstream-correctness overlay also changes the tool preamble.
+    if hashlib.sha256(original.encode()).hexdigest() not in {
+        V028_STREAMING_PARSER_SHA256,
+        CORRECTED_STREAMING_PARSER_SHA256,
+    }:
         raise ValueError("generated block parser source differs from the pinned runtime")
     return apply_replacements(original, (V028_GENERATED_BLOCK_PARSER,))
 

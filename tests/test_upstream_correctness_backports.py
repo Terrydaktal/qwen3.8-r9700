@@ -26,6 +26,8 @@ import numpy as np
 import pytest
 import regex
 
+from qwen_r9700_lab.radiance_request_timeline import GeneratedBlockUsage
+
 ROOT = Path(__file__).resolve().parents[1]
 RELEASE = ROOT / "experiments/radiance-public"
 SPEC = importlib.util.spec_from_file_location(
@@ -365,7 +367,7 @@ def test_composes_with_existing_snapshot_and_scheduler_hooks():
     compile(runner, "runner-with-chat-overlay", "exec")
 
 
-def parser_engine(sources, monkeypatch):
+def parser_engine(sources, monkeypatch, tokenizer=None):
     """Load the actual standalone parser engine without loading a GPU runtime."""
     for name in ("vllm", "vllm.parser", "vllm.parser.engine"):
         module = types.ModuleType(name)
@@ -400,7 +402,7 @@ def parser_engine(sources, monkeypatch):
         if isinstance(n, (ast.Assign, ast.FunctionDef))
     ]
     execute(nodes, ns)
-    return modules["streaming_parser_engine"].StreamingParserEngine(ns["qwen3_config"](), None)
+    return modules["streaming_parser_engine"].StreamingParserEngine(ns["qwen3_config"](), tokenizer)
 
 
 @pytest.mark.parametrize("width", [1, 2, 7, 4096])
@@ -437,6 +439,40 @@ def test_real_tool_boundary_survives_reasoning_close_in_same_delta(monkeypatch, 
     assert args == "<parameter=command>printf ok</parameter>"
     assert sum(e.type.name == "TOOL_CALL_START" for e in events) == 1
     assert sum(e.type.name == "TOOL_CALL_END" for e in events) == 1
+
+
+@pytest.mark.parametrize("width", [1, 3, 99])
+def test_generated_tool_usage_with_pinned_qwen3_parser(monkeypatch, width):
+    vocabulary = {
+        1: "</think>", 2: "<tool_call>", 3: "</tool_call>", 4: "\n",
+        5: "<function=", 6: "archive_search>", 7: "<parameter=", 8: "query>",
+        9: "example", 10: "</parameter>", 11: "</function>", 12: "second",
+    }
+    def decode(ids):
+        return "".join(vocabulary[tid] for tid in ids)
+
+    tokenizer = Namespace(
+        get_vocab=lambda: {text: tid for tid, text in vocabulary.items()},
+        decode=decode, all_special_tokens=[], all_special_ids=[],
+    )
+    engine = parser_engine(CORRECTED, monkeypatch, tokenizer)
+    engine.feed(vocabulary[1], [1])
+    usage = GeneratedBlockUsage(engine._resolved_token_ids)
+    ids = [2, 4, 5, 6, 7, 8, 9, 10, 11, 4, 3, 4, 2, 5, 6, 7, 8, 12, 10, 11, 3]
+    for start in range(0, len(ids), width):
+        tokens = ids[start : start + width]
+        text = decode(tokens)
+        events = engine.feed(text, tokens)
+        usage.observe_events("text", events)
+        # The pinned adapter emits a name and call ID together at this index.
+        calls = [Namespace(index=event.tool_index, id=f"call-{event.tool_index}",
+                           function=Namespace(name=event.value))
+                 for event in events if event.type.name == "TOOL_NAME"]
+        usage.publish(Namespace(tool_calls=calls, content=None, reasoning=None), tokens, text, finished=False)
+    assert usage.published == [
+        {"kind": "tool", "index": 0, "tokens": 9},
+        {"kind": "tool", "index": 1, "tokens": 7},
+    ]
 
 
 def test_delegating_parser_hands_off_complete_post_reasoning_text():
@@ -735,6 +771,7 @@ def test_full_existing_chat_overlay_composes_with_candidate(tmp_path, monkeypatc
     for relative, fixture in (
         ("vllm/v1/engine/async_llm.py", "vllm_028_request_timeline_async_llm.py.gz"),
         ("vllm/renderers/hf.py", "vllm_028_prefix_lineage_hf.py.gz"),
+        ("vllm/renderers/base.py", "vllm_028_query_attribution_base.py.gz"),
     ):
         target = package / relative
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -770,10 +807,15 @@ def test_full_existing_chat_overlay_composes_with_candidate(tmp_path, monkeypatc
     )
     for path, text in sources.items():
         compile(text, str(path), "exec")
-    assert len(sources) == 22
+    assert len(sources) == 27
     assert {
+        package / "qwen_chat_scheduling.py",
+        package / "qwen_radiance_admission.py",
+        package / "vllm/parser/engine/streaming_parser_engine.py",
+        package / "vllm/parser/engine/parser_engine.py",
         package / "vllm/v1/engine/async_llm.py",
         package / "vllm/renderers/hf.py",
+        package / "vllm/renderers/base.py",
         package / "qwen_radiance_token_continuation.py",
         package / "qwen_radiance_token_continuation_runtime.py",
     } <= sources.keys()

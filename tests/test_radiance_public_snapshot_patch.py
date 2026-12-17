@@ -18,7 +18,7 @@ from types import MethodType, SimpleNamespace
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-PATCH_SCRIPT = REPO_ROOT / "experiments" / "radiance-public" / "patch_streaming_snapshot.py"
+PATCH_SCRIPT = REPO_ROOT / "runtime/radiance/patch_streaming_snapshot.py"
 QUALIFIED_SCHEDULER = REPO_ROOT / "tests/fixtures/vllm_027_scheduler_before_tail_publication.py.gz"
 
 # The two release paths from the pinned MambaManager, with a minimal block pool
@@ -319,6 +319,7 @@ def test_chat_storage_patch_is_idempotent_and_rejects_unknown_scheduler(
     ).read_bytes()
     assert engine.read_text().count("def qwen_response_outcome(") == 1
     assert engine.read_text().count("def qwen_answer_priority(") == 1
+    assert engine.read_text().count("def qwen_idle_for_handoff(") == 1
     assert engine.read_text().count("input_queue.get(timeout=0.02)") == 1
     assert "getattr(self.scheduler, 'priority_hold', None)" in engine.read_text()
     assert serving.read_text().count("prepare_tool_handover(request)") == 1
@@ -332,7 +333,7 @@ def test_chat_storage_patch_is_idempotent_and_rejects_unknown_scheduler(
     assert factory.read_text().count("qwen_chat_fs") == 1
     assert output.read_text().count("qwen_fair: dict | None = None") == 1
     assert runner.read_text().count("before_forward(self, scheduler_output)") == 1
-    assert runner.read_text().count("after_forward_prepare(self, scheduler_output)") == 2
+    assert runner.read_text().count("after_forward_prepare(self, scheduler_output, batch_desc.cg_mode)") == 2
     assert scheduler.read_text().count("fair.get('barrier')") == 1
     fair_scheduler = scheduler.read_text()
     fair_start = fair_scheduler.index("store_jobs = self._build_store_jobs")
@@ -344,6 +345,12 @@ def test_chat_storage_patch_is_idempotent_and_rejects_unknown_scheduler(
     assert (tmp_path / "qwen_radiance_fair_scheduler.py").read_bytes() == (
         PATCH_SCRIPT.with_name("radiance_fair_scheduler.py").read_bytes()
     )
+    assert (tmp_path / "qwen_chat_scheduling.py").read_bytes() == core.with_name(
+        "chat_scheduling.py"
+    ).read_bytes()
+    assert (tmp_path / "qwen_radiance_admission.py").read_bytes() == core.with_name(
+        "radiance_admission.py"
+    ).read_bytes()
     serving.write_text("# unexpected serving source\n")
     with pytest.raises(ValueError, match="serving source differs"):
         installer.install(tmp_path, core, tier)
@@ -369,6 +376,7 @@ def test_cache_preparation_finishes_before_every_execution_route(
     installer = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(installer)
     source = '''def execute_model(self, scheduler_output, mode, dummy_run=False):
+        batch_desc = SimpleNamespace(cg_mode=mode)
         if not dummy_run:
             # Update the request states.
             pass
@@ -394,10 +402,10 @@ def test_cache_preparation_finishes_before_every_execution_route(
         pending[0] = True
         calls.append("prepare")
 
-    def finish_prepare(runner, output):
+    def finish_prepare(runner, output, actual_mode):
         assert pending[0]
         pending[0] = False
-        calls.append("finish_prepare")
+        calls.append(("finish_prepare", actual_mode))
 
     def run(mode):
         assert not pending[0], "GPU execution bypassed cache preparation completion"
@@ -411,14 +419,14 @@ def test_cache_preparation_finishes_before_every_execution_route(
             after_forward_prepare=finish_prepare,
         ),
     )
-    namespace = {"nullcontext": nullcontext}
+    namespace = {"nullcontext": nullcontext, "SimpleNamespace": SimpleNamespace}
     # Execute only this test's fixed source after applying the real installer.
     exec(compile(patched, "patched_runner_routes.py", "exec"), namespace)  # noqa: S102
     runner = SimpleNamespace(kv_connector=SimpleNamespace(pre_forward=prepare), run=run)
     for mode in ("FULL", "PIECEWISE", "NONE"):
         calls.clear()
         namespace["execute_model"](runner, SimpleNamespace(), mode)
-        assert calls == ["before", "prepare", "finish_prepare", mode]
+        assert calls == ["before", "prepare", ("finish_prepare", mode), mode]
 
 
 def test_chat_storage_abi_authenticates_every_runtime_module_and_launcher():
@@ -426,9 +434,16 @@ def test_chat_storage_abi_authenticates_every_runtime_module_and_launcher():
     path = base / "snapshot-abi-chat-cache-v1.json"
     abi = hashlib.sha256(path.read_bytes()).hexdigest()
     manifest = json.loads(path.read_text())
-    candidate = json.loads((base / "cache-preview-release.json").read_text())
-    assert candidate["parent_runtime_abi"] == abi
-    pending = candidate["files"]
+    pending = {}
+    for candidate_name in (
+        "cache-preview-release.json", "tool-cycle-timing-release.json", "decode-path-telemetry-release.json",
+        "snapshot-encoder-release.json", "paired-decode-capture-release.json",
+        "runtime-kfd-namespace-release.json", "exact-cache-preview-timing-release.json", "tool-batch-timing-release.json",
+        "chat-scheduling-release.json", "disk-preview-candidate-release.json",
+    ):
+        candidate = json.loads((base / candidate_name).read_text())
+        if candidate["parent_runtime_abi"] == abi:
+            pending.update(candidate["files"])
     assert manifest["storage"]["secondary_tier"] == "qwen_chat_fs"
     assert {
         "radiance_cache.py", "radiance_memory.py", "radiance_cache_telemetry.py",
@@ -442,11 +457,9 @@ def test_chat_storage_abi_authenticates_every_runtime_module_and_launcher():
     assert manifest["serving"]["max_model_len"] == extended["max_model_len"]
     assert manifest["storage"]["data_contract"]["extended_context"] == extended
     for name, expected in manifest["runtime"]["chat_storage"]["modules"].items():
-        source = (
-            REPO_ROOT / "src/qwen_r9700_lab"
-            if name in ("radiance_cache.py", "radiance_memory.py", "radiance_cache_telemetry.py", "radiance_pinned_memory.py", "radiance_kfd_trace.py", "radiance_request_timeline.py", "radiance_prefix_lineage.py", "radiance_prefix_runtime.py", "radiance_token_continuation.py", "radiance_token_continuation_runtime.py")
-            else base
-        ) / name
+        source = REPO_ROOT / "src/qwen_r9700_lab" / name
+        if not source.is_file():
+            source = base / name
         assert hashlib.sha256(source.read_bytes()).hexdigest() == pending.get(name, expected)
     launcher = base / "launch_public_clean_snapshot_server.sh"
     frontend = (REPO_ROOT / "scripts/pi-radiance-launch-helper").read_text()
@@ -459,10 +472,11 @@ def test_chat_storage_abi_authenticates_every_runtime_module_and_launcher():
     assert 'QWEN_RADIANCE_CACHE_ABI: $cache_abi' in frontend
     assert 'for candidate in "$runtime_abi"' in frontend
     assert "qwen-radiance-public-clean-${candidate:0:16}" in frontend
-    assert '"max_tokens":96' in frontend
-    assert "Output exactly sixty-four short words separated by spaces" in frontend
-    assert "JIT compilation during inference" in frontend
-    assert "refusing to start Pi" in frontend
+    controller = (REPO_ROOT / "src/qwen_r9700_lab/radiance_backend.py").read_text()
+    assert '"max_tokens": 96' in controller
+    assert "Output exactly sixty-four short words separated by spaces" in controller
+    assert "JIT compilation during inference" in controller
+    assert "|| die 'Radiance startup warmup failed'" in frontend
     assert (
         f"readonly REMOTE_LAUNCHER_SHA256={hashlib.sha256(launcher.read_bytes()).hexdigest()}"
         in frontend
@@ -481,6 +495,52 @@ def test_chat_storage_abi_authenticates_every_runtime_module_and_launcher():
     assert "sleep 0.1" in launcher_text
 
 
+def test_chat_scheduling_overlay_stages_new_policy_with_existing_snapshot_data_abi(tmp_path):
+    base = PATCH_SCRIPT.parent
+    spec = importlib.util.spec_from_file_location(
+        "cache_preview_release", base / "prepare_cache_preview_release.py"
+    )
+    preparer = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(preparer)
+    parent_path = base / preparer.MANIFEST
+    parent = json.loads(parent_path.read_bytes())
+    active_abi = hashlib.sha256(parent_path.read_bytes()).hexdigest()
+    candidate_path = base / "chat-scheduling-release.json"
+    candidate = json.loads(candidate_path.read_bytes())
+    if candidate["parent_runtime_abi"] != active_abi:
+        # A promoted overlay must still match the deployed module inventory.
+        active_modules = parent["runtime"]["chat_storage"]["modules"] | parent["runtime"]["release_files"]
+        assert set(candidate["new_chat_modules"]) <= parent["runtime"]["chat_storage"]["modules"].keys()
+        for name, digest in candidate["files"].items():
+            assert active_modules[name] == digest
+        return
+    staged = tmp_path / "candidate"
+
+    receipt = preparer.prepare(staged, candidate_path)
+    assert receipt["parent_runtime_abi"] == hashlib.sha256(
+        parent_path.read_bytes()
+    ).hexdigest()
+    assert receipt["runtime_abi"] != receipt["parent_runtime_abi"]
+    assert receipt["data_abi"] == parent["storage"]["data_abi"]
+    staged_manifest = json.loads((staged / preparer.MANIFEST).read_bytes())
+    assert staged_manifest["storage"] == parent["storage"]
+    runtime_files = (
+        staged_manifest["runtime"]["chat_storage"]["modules"]
+        | staged_manifest["runtime"]["release_files"]
+    )
+    assert "radiance_admission.py" in staged_manifest["runtime"]["chat_storage"]["modules"]
+    for name, digest in candidate["files"].items():
+        assert runtime_files[name] == digest
+        source = staged / "radiance-vllm-mxfp4" / name
+        assert hashlib.sha256(source.read_bytes()).hexdigest() == digest
+
+    del candidate["new_chat_modules"]
+    undeclared = tmp_path / "undeclared.json"
+    undeclared.write_text(json.dumps(candidate))
+    with pytest.raises(ValueError, match="unexpected overlay module: chat_scheduling.py"):
+        preparer.prepare(tmp_path / "unavailable", undeclared)
+
+
 @pytest.mark.parametrize("runtime_abi", ["a" * 64, "b" * 64])
 def test_container_start_preserves_native_caches_by_runtime_identity(tmp_path, runtime_abi):
     launcher = PATCH_SCRIPT.with_name("launch_public_clean_snapshot_server.sh").read_text()
@@ -495,7 +555,10 @@ def test_container_start_preserves_native_caches_by_runtime_identity(tmp_path, r
         "data_abi": "d" * 64,
         "container_name": "synthetic-startup",
         "startup_id": "synthetic-lifetime",
-        "cache_root": str(tmp_path / "persistent cache"),
+        "cache_root": str(tmp_path / "compile cache"),
+        "state_root": str(tmp_path / "controller state"),
+        "release_root": str(tmp_path / "runtime release"),
+        "snapshots": str(tmp_path / "snapshot stores"),
         "launcher_root": "/release",
         "optimized_root": "/optimized",
         "speed_root": "/speed",
@@ -531,10 +594,18 @@ def test_container_start_preserves_native_caches_by_runtime_identity(tmp_path, r
     assert environment["TORCHINDUCTOR_CACHE_DIR"] == f"/cache/runtime/{runtime_abi}/inductor"
     assert environment["TRITON_CACHE_DIR"] == f"/cache/runtime/{runtime_abi}/triton"
     mounts = [args[i + 1] for i, arg in enumerate(args) if arg == "-v"]
-    assert f"{variables['cache_root']}:/cache" in mounts
+    assert f"{variables['state_root']}:/cache" in mounts
+    assert f"{variables['cache_root']}/runtime:/cache/runtime" in mounts
+    assert f"{variables['snapshots']}:/cache/snapshots" in mounts
+    assert f"{variables['release_root']}/payload:/cache/payload:ro" in mounts
     assert "--rm" in args
     assert args[args.index("--max-model-len") + 1] == "319000"
     assert args[args.index("--kv-cache-memory") + 1] == "12200000000"
+    assert args[args.index("--tool-call-parser") + 1] == "qwen3_xml"
+    assert args[args.index("--reasoning-parser") + 1] == "qwen3"
+    assert "--tool-parser-plugin" not in args
+    kwargs = json.loads(args[args.index("--default-chat-template-kwargs") + 1])
+    assert kwargs["tool_call_format"] == "xml"
 
 
 def test_snapshot_states_survive_both_mamba_release_paths_without_accumulating():

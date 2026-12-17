@@ -974,7 +974,8 @@ def _merge_io_history(prior: dict, current: dict) -> dict:
         # Recreating a retired data ABI can restart io.json. Keep separate epochs
         # so its new writes are added, while a pending deletion is deduplicated.
         merged = {**prior, **current, "epochs": combined, "available": True}
-        for key in ("written_file_bytes", "written_raw_bytes", "written_blocks", "reused_blocks",
+        for key in ("read_file_bytes", "read_raw_bytes", "read_blocks", "written_file_bytes",
+                    "written_raw_bytes", "written_blocks", "reused_blocks",
                     "verification_file_bytes", "write_failures", "compression_seconds"):
             if any(key in row for row in combined.values()):
                 merged[key] = sum(row.get(key, 0) for row in combined.values())
@@ -983,7 +984,8 @@ def _merge_io_history(prior: dict, current: dict) -> dict:
             merged["since"] = min(starts)
         return merged
     merged = {**prior, **current}
-    for key in ("written_file_bytes", "written_raw_bytes", "written_blocks", "reused_blocks",
+    for key in ("read_file_bytes", "read_raw_bytes", "read_blocks", "written_file_bytes",
+                "written_raw_bytes", "written_blocks", "reused_blocks",
                 "verification_file_bytes", "write_failures", "compression_seconds"):
         if key in prior or key in current:
             values = (prior.get(key, 0), current.get(key, 0))
