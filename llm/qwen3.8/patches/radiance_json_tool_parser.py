@@ -1,1 +1,1 @@
-../../../runtime/radiance/radiance_json_tool_parser.py
+../radiance_json_tool_parser.py

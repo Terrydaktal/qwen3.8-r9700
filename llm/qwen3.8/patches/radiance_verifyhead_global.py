@@ -1,1 +1,1 @@
-../../../runtime/radiance/radiance_verifyhead_global.py
+../radiance_verifyhead_global.py

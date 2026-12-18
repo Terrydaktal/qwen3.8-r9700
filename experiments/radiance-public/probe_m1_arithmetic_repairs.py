@@ -1,1 +1,1 @@
-../../runtime/radiance/probe_m1_arithmetic_repairs.py
+../../llm/qwen3.8/probe_m1_arithmetic_repairs.py

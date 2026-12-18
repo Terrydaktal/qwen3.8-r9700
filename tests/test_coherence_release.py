@@ -486,7 +486,10 @@ def test_serving_sources_move_without_changing_portable_snapshot_identity(monkey
         assert source.is_file() and not source.is_symlink()
         assert (ROOT / name).resolve() == source
     moved_identity = cli.snapshot_identity(release)
-    monkeypatch.setattr(cli, "integration_source", lambda name: ROOT / name)
+    installed = cli.integration_source
+    monkeypatch.setattr(
+        cli, "integration_source", lambda name: ROOT / name if name in serving_names else installed(name)
+    )
     assert cli.snapshot_identity(release) == moved_identity
 
 

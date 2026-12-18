@@ -1,1 +1,1 @@
-../../../runtime/radiance/build_mxfp4_dispatch.py
+../build_mxfp4_dispatch.py

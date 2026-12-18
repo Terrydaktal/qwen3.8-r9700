@@ -1,1 +1,1 @@
-../../../runtime/radiance/probe_attention_precision_oracle.py
+../probe_attention_precision_oracle.py

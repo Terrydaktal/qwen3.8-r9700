@@ -1,1 +1,1 @@
-../../runtime/radiance/radiance_verifyhead_global.py
+../../llm/qwen3.8/radiance_verifyhead_global.py

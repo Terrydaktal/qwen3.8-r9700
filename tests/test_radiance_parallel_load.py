@@ -299,8 +299,9 @@ def test_concurrent_batches_bound_active_readers_without_ordered_result_deadlock
 
 
 def test_reported_parallelism_respects_global_byte_cap():
-    assert cache.read_parallelism(27 * 1024**2, 159) == 3
-    assert cache.read_parallelism(27 * 1024**2, 159, max_inflight_bytes=1024**3) == 3
+    assert cache.read_parallelism(27 * 1024**2, 159) == 4
+    assert cache.read_parallelism(27 * 1024**2, 159, max_inflight_bytes=1024**3) == 4
+    assert cache.read_parallelism(27 * 1024**2,159,max_inflight_bytes=160*1024**2) == 2
     assert cache.read_parallelism(len(BLOCK), 0) == 0
     assert cache.read_parallelism(len(BLOCK), 1) == 1
 

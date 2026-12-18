@@ -90,6 +90,29 @@ CONTROL_FILE = re.compile(r"([0-9a-f]{32})\.(request|response)\.json\Z")
 _WRITE_LOCKS = tuple(threading.Lock() for _ in range(64))
 READ_WORKERS = 4
 READ_INFLIGHT_BYTES = 256 * 1024**2
+
+
+class ByteBudget:
+    def __init__(self, capacity):
+        self.capacity = capacity
+        self.remaining = capacity
+        self.condition = threading.Condition()
+
+    @contextlib.contextmanager
+    def reserve(self, size):
+        size = min(size, self.capacity)
+        with self.condition:
+            self.condition.wait_for(lambda: self.remaining >= size)
+            self.remaining -= size
+        try:
+            yield
+        finally:
+            with self.condition:
+                self.remaining += size
+                self.condition.notify_all()
+
+
+_BUFFER_POOL = ByteBudget(READ_INFLIGHT_BYTES)
 _READ_SLOTS = threading.BoundedSemaphore(READ_WORKERS)
 # Completed ahead-of-order futures also own decoded buffers. Bound whole
 # batches rather than individual futures: reserving buffers out of order can
@@ -109,7 +132,7 @@ class SnapshotIntegrityError(ValueError):
 
 def read_parallelism(expected_size, count, *, workers=READ_WORKERS,
                      max_inflight_bytes=READ_INFLIGHT_BYTES):
-    """Bound encoded, sliced and decoded buffers without retaining a full head."""
+    """Bound encoded and decoded buffers without retaining a full head."""
     if not isinstance(expected_size, int) or expected_size < 1:
         raise ValueError("snapshot block size must be positive")
     if not isinstance(workers, int) or isinstance(workers, bool) or not 1 <= workers <= READ_WORKERS:
@@ -117,7 +140,7 @@ def read_parallelism(expected_size, count, *, workers=READ_WORKERS,
     if not isinstance(max_inflight_bytes, int) or max_inflight_bytes < 1:
         raise ValueError("snapshot read byte budget must be positive")
     # A single block is the unavoidable minimum even if larger than the budget.
-    slots = max(1, min(max_inflight_bytes, READ_INFLIGHT_BYTES) // (3 * expected_size + HEADER.size))
+    slots = max(1, min(max_inflight_bytes, READ_INFLIGHT_BYTES) // (2 * expected_size + HEADER.size + 1))
     return min(workers, slots, count)
 
 
@@ -636,7 +659,7 @@ class ChatStore:
 
     def read(self, key: str, expected_size: int) -> bytes:
         with contextlib.closing(self.read_many([key], expected_size)) as blocks:
-            return next(blocks)
+            return bytes(next(blocks))
 
     def read_many(self, keys: list[str], expected_size: int, *, workers=READ_WORKERS,
                   max_inflight_bytes=READ_INFLIGHT_BYTES):
@@ -650,7 +673,7 @@ class ChatStore:
         width = read_parallelism(expected_size, len(keys), workers=workers,
                                  max_inflight_bytes=max_inflight_bytes)
         captured = cache_telemetry.capture_context()
-        with _READ_BATCH_SLOTS, self.lock():
+        with _READ_BATCH_SLOTS, self.lock(), _BUFFER_POOL.reserve(width * (2 * expected_size + HEADER.size + 1)):
             if not self.current():
                 raise ValueError("snapshot generation was retired")
             counts = {
@@ -690,7 +713,7 @@ class ChatStore:
                                 if size != expected_size:
                                     raise ValueError("snapshot block size differs from the runtime")
                                 raise SnapshotIntegrityError("snapshot encoded block exceeds its raw size")
-                            data = decode_block(encoded, expected_size)
+                            data = decode_block(memoryview(encoded), expected_size)
                         except SnapshotIntegrityError:
                             # A confirmed corrupt object is not a usable disk
                             # head. Make it a miss so recomputed data can replace
@@ -770,25 +793,72 @@ class ChatStore:
             if prior.get("generation") != self.chat["generation"]:
                 result["missing"] = result["keys"]
                 return result
-            verified_bytes = 0
+            def verify(job):
+                key, path, before = job
+                size = 0
+                try:
+                    with path.open("rb") as stream:
+                        encoded = stream.read(block_size + HEADER.size + 1)
+                        if len(encoded) > block_size + HEADER.size:
+                            raise ValueError("snapshot exceeds expected block size")
+                        _release_payload_page_cache(stream.fileno(), len(encoded))
+                    decode_block(memoryview(encoded), block_size)
+                    size = len(encoded)
+                    if before != self._fingerprint(path):
+                        raise ValueError("snapshot changed during verification")
+                    return key, "verified", before, size
+                except FileNotFoundError:
+                    return key, "missing", None, size
+                except (OSError, ValueError, zstandard.ZstdError):
+                    return key, "invalid", None, size
+
+            jobs = []
             for key in result["keys"]:
                 path = self.path(key)
                 try:
-                    before = self._fingerprint(path)
-                    if known.get(key) != before and self._verified.get((key, block_size)) != before:
-                        with path.open("rb") as stream:
-                            encoded = stream.read()
-                            _release_payload_page_cache(stream.fileno(), len(encoded))
-                        decode_block(encoded, block_size)
-                        verified_bytes += len(encoded)
-                        if before != self._fingerprint(path):
-                            raise ValueError("snapshot changed during verification")
-                    result["verified"][key] = before
-                    self._verified[key, block_size] = before
+                    fingerprint = self._fingerprint(path)
                 except FileNotFoundError:
                     result["missing"].append(key)
-                except (OSError, ValueError, zstandard.ZstdError):
+                    continue
+                except (OSError, ValueError):
                     result["invalid"].append(key)
+                    continue
+                if fingerprint in (
+                    known.get(key),
+                    self._verified.get((key, block_size)),
+                ):
+                    result["verified"][key] = fingerprint
+                else:
+                    jobs.append((key, path, fingerprint))
+
+            verified_bytes = 0
+            captured = cache_telemetry.capture_context()
+
+            def measured(job):
+                return cache_telemetry.run_with_context(
+                    lambda: verify(job), captured
+                )
+
+            width = read_parallelism(block_size, len(jobs))
+            with _BUFFER_POOL.reserve(width * (2 * block_size + HEADER.size + 1)):
+                with (
+                    ThreadPoolExecutor(max_workers=width)
+                    if width > 1
+                    else contextlib.nullcontext() as pool
+                ):
+                    for key, status, fp, size in (
+                        pool.map(measured, jobs) if pool else map(verify, jobs)
+                    ):
+                        verified_bytes += size
+                        if status == "verified":
+                            result[status][key] = fp
+                        else:
+                            result[status].append(key)
+            result["verified"] = dict(sorted(result["verified"].items()))
+            for key, fp in result["verified"].items():
+                self._verified[key, block_size] = fp
+            for status in ("missing", "invalid"):
+                result[status].sort()
             self._record_io({"verification_file_bytes": verified_bytes})
             return result
 

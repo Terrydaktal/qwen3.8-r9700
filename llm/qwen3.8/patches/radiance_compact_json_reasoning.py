@@ -1,1 +1,1 @@
-../../../runtime/radiance/radiance_compact_json_reasoning.py
+../radiance_compact_json_reasoning.py

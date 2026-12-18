@@ -1,1 +1,1 @@
-../../../runtime/radiance/patch_chat_snapshot.py
+../patch_chat_snapshot.py

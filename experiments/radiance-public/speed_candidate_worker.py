@@ -1,1 +1,1 @@
-../../runtime/radiance/speed_candidate_worker.py
+../../llm/qwen3.8/speed_candidate_worker.py

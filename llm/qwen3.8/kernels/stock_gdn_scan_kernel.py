@@ -1,1 +1,1 @@
-../../../runtime/radiance/stock_gdn_scan_kernel.py
+../stock_gdn_scan_kernel.py

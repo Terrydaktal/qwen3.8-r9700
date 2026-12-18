@@ -1,1 +1,1 @@
-../../../runtime/radiance/speed_candidate_worker.py
+../speed_candidate_worker.py

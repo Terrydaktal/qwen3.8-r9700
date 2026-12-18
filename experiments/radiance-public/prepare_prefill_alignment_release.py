@@ -59,7 +59,7 @@ def prepare(
     gdn_qualification=None,
 ):
     # Freeze the regular serving files. The experiment directory contains compatibility links.
-    source = Path(__file__).resolve().parents[2] / "runtime/radiance"
+    source = Path(__file__).resolve().parents[2] / "llm/qwen3.8"
     manifest = json.loads((parent / "optimized-release.json").read_text())
     profile = json.loads(profile.read_text())
     if profile["optimized_d7"]["manifest_sha256"] != digest(

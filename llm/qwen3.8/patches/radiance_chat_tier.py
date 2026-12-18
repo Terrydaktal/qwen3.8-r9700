@@ -1,1 +1,1 @@
-../../../runtime/radiance/radiance_chat_tier.py
+../radiance_chat_tier.py

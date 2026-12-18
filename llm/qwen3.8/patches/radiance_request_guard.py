@@ -1,1 +1,1 @@
-../../../runtime/radiance/radiance_request_guard.py
+../radiance_request_guard.py

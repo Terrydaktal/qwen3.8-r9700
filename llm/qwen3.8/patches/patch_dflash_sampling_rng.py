@@ -1,1 +1,1 @@
-../../../runtime/radiance/patch_dflash_sampling_rng.py
+../patch_dflash_sampling_rng.py

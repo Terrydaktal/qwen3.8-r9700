@@ -1,1 +1,1 @@
-../../../runtime/radiance/prefill_dynamic_conv.py
+../prefill_dynamic_conv.py

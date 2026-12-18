@@ -1,1 +1,1 @@
-../../runtime/radiance/attention_precision_release.py
+../../llm/qwen3.8/attention_precision_release.py

@@ -1,1 +1,1 @@
-../../runtime/radiance/build_stock_m1_attention_shared.py
+../../llm/qwen3.8/build_stock_m1_attention_shared.py

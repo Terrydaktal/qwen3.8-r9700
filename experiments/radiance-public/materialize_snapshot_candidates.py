@@ -13,6 +13,8 @@ def replace_once(source, old, new):
 
 
 def cache_source(source):
+    if "_BUFFER_POOL = ByteBudget(" in source:
+        return source  # Already contains bounded reads and parallel verification.
     source = replace_once(
         source, "3 * expected_size + HEADER.size", "2 * expected_size + HEADER.size + 1"
     )

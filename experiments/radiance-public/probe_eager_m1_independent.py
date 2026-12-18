@@ -1,1 +1,1 @@
-../../runtime/radiance/probe_eager_m1_independent.py
+../../llm/qwen3.8/probe_eager_m1_independent.py

@@ -21,7 +21,7 @@ import uuid
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-RUNTIME = ROOT / "runtime/radiance"
+RUNTIME = ROOT / "llm/qwen3.8"
 EXPERIMENTS = ROOT / "experiments/radiance-public"
 MODEL = "qwen3.8-27b-uncensored-mxfp4-public-snapshot-candidate"
 EXPERIMENTAL_WORKER = "experimental_runtime_worker.py"
@@ -392,6 +392,10 @@ def check_performance_state(state, bindings):
 
 def integration_source(name):
     """Resolve serving sources behind the existing released integration keys."""
+    # 0.1.0 predates the disk-preview reader in src. Keep its qualified
+    # bytes and snapshot identity independent of current development.
+    if name == "src/qwen_r9700_lab/radiance_cache.py":
+        return ROOT / "releases/0.1.0/radiance_cache.py"
     source = ROOT / name
     if source.is_relative_to(EXPERIMENTS):
         return RUNTIME / source.relative_to(EXPERIMENTS)

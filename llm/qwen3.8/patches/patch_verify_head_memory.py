@@ -1,1 +1,1 @@
-../../../runtime/radiance/patch_verify_head_memory.py
+../patch_verify_head_memory.py

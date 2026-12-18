@@ -1,1 +1,1 @@
-../../runtime/radiance/bootstrap_radiance_release.py
+../../llm/qwen3.8/bootstrap_radiance_release.py

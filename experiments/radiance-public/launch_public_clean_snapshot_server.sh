@@ -1,1 +1,1 @@
-../../runtime/radiance/launch_public_clean_snapshot_server.sh
+../../llm/qwen3.8/launch_public_clean_snapshot_server.sh

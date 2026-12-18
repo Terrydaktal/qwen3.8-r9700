@@ -52,7 +52,9 @@ def run():
         )
     n = 27000832
     keys = [f"g0-{i:064x}.qkv" for i in range(8)]
-    read3 = reader_variant(c.ChatStore.read_many)
+    reader = reader_variant(c.ChatStore.read_many)
+    def read3(store,keys,size):
+        return reader(store,keys,size,workers=3)
     with tempfile.TemporaryDirectory() as tmp:
         directory = Path(tmp) / "build"
         build(Path(c.__file__).parent, directory)
@@ -64,6 +66,7 @@ def run():
         spec.loader.exec_module(candidate)
         read4 = candidate.ChatStore.read_many
         verifier = candidate.ChatStore.prepare_publication
+        promoted = hasattr(c,"_BUFFER_POOL")
         writer = candidate.ChatStore.write_many
         store = c.ChatStore(tmp, {"id": "a" * 64, "generation": "b" * 64})
         store.activate()
@@ -80,6 +83,8 @@ def run():
                     funcs = {"base": write}
                 else:
                     funcs[name] = write
+            if promoted:
+                funcs={"current":funcs["base"]}
             result[f"write_raw={raw}"] = alternating(funcs)
             assert store.path(keys[0]).read_bytes() == c.encode_block(data)
 
@@ -88,7 +93,7 @@ def run():
                 r = f(store, keys, n)
                 assert not r["invalid"] and len(r["verified"]) == len(keys)
 
-            result[f"verify_raw={raw}"] = alternating(
+            result[f"verify_raw={raw}"] = alternating({"current":lambda:verify(verifier)} if promoted else
                 {
                     k: lambda f=f: verify(f)
                     for k, f in (

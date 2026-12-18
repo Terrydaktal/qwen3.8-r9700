@@ -11,7 +11,7 @@ from patch_draft_head_initialization import UPSTREAM as DRAFT_UPSTREAM
 from patch_gdn_extreme_decay import LIBRARY_SHA256, PREIMAGE, SOURCE_SHA256
 
 ROOT = Path(__file__).resolve().parents[2]
-BASE = ROOT / "runtime/radiance"
+BASE = Path(__file__).resolve().parent
 
 
 def sha(path):

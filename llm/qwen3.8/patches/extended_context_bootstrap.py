@@ -1,1 +1,1 @@
-../../../runtime/radiance/extended_context_bootstrap.py
+../extended_context_bootstrap.py

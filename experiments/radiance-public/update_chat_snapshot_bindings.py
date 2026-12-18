@@ -1,1 +1,1 @@
-../../runtime/radiance/update_chat_snapshot_bindings.py
+../../llm/qwen3.8/update_chat_snapshot_bindings.py

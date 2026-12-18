@@ -1,1 +1,1 @@
-../../runtime/radiance/patch_gdn_extreme_decay.py
+../../llm/qwen3.8/patch_gdn_extreme_decay.py

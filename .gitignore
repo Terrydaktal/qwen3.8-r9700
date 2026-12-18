@@ -1,0 +1,58 @@
+# python
+__pycache__/
+*.pyc
+# local deploy state (mounted into the container; not source)
+.env
+docker-compose.dev.yml
+docker-compose.override.yml
+models/
+vllm-cache/
+benchmarks/runs/
+# local R4D checkout/build output; the image fetches its own immutable pin
+libr4d/
+# native build outputs
+*.so
+rocm-bandwidth-test
+
+# editor / os
+*.swp
+.DS_Store
+
+# Coherence local state and private evidence
+.build/
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+node_modules/
+.env
+*.so
+*.hsaco
+*.pt
+*.pth
+*.npy
+*.npz
+*.safetensors
+*.gguf
+private/
+artifacts/
+sessions/
+.pi/
+.pi-client-source
+# Derived transcript search databases contain private words and source metadata.
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite-journal
+test-results.xml
+
+# Native engine workspaces and private profiling artifacts
+/llm/qwen4/source/
+/llm/qwen4/baseline/
+/llm/qwen4/build-gfx*/
+/llm/qwen4/ccache/
+/diagnostics/captures/
+/diagnostics/dumps/
+/diagnostics/profiles/
+/diagnostics/traces/

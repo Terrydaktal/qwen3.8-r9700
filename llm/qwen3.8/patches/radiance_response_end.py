@@ -1,1 +1,1 @@
-../../../runtime/radiance/radiance_response_end.py
+../radiance_response_end.py

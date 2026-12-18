@@ -1,1 +1,1 @@
-../../runtime/radiance/optimized_pi_release.py
+../../llm/qwen3.8/optimized_pi_release.py

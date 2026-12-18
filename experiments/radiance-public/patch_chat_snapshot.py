@@ -1,1 +1,1 @@
-../../runtime/radiance/patch_chat_snapshot.py
+../../llm/qwen3.8/patch_chat_snapshot.py

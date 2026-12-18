@@ -1,1 +1,1 @@
-../../../runtime/radiance/prefill_activation_tiles.py
+../prefill_activation_tiles.py

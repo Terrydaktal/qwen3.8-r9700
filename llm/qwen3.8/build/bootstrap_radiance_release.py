@@ -1,1 +1,1 @@
-../../../runtime/radiance/bootstrap_radiance_release.py
+../bootstrap_radiance_release.py

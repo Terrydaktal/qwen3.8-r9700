@@ -1,0 +1,53 @@
+name: CPU verification
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  engine:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: Terrydaktal/aimgr
+          ref: ${{ vars.AIMGR_REVISION || 'main' }}
+          path: aimgr
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          path: qwen3.8-r9700
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Terrydaktal/qwen4-r9700
+          ref: ${{ vars.QWEN4_REVISION || 'main' }}
+          path: qwen4-r9700
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Terrydaktal/image-inference
+          ref: ${{ vars.IMAGE_INFERENCE_REVISION || 'main' }}
+          path: image-inference
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Terrydaktal/text-inference
+          ref: ${{ vars.TEXT_INFERENCE_REVISION || 'main' }}
+          path: text-inference
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Terrydaktal/pi-client
+          ref: ${{ vars.PI_CLIENT_REVISION || 'main' }}
+          token: ${{ github.event_name != 'pull_request' && secrets.PI_CLIENT_READ_TOKEN || github.token }}
+          path: pi-client
+          persist-credentials: false
+      - name: Connect engine and launcher integration paths
+        working-directory: ${{ github.workspace }}
+        run: python3 aimgr/tools/link_workspace.py --legacy
+      - uses: astral-sh/setup-uv@v6
+      - working-directory: inference
+        run: uv run --python 3.12 --frozen --extra cpu-tests python -m pytest -q tests/test_inference_layout.py tests/test_coherence_release.py tests/test_coherence_readme.py tests/test_radiance_public_snapshot_patch.py

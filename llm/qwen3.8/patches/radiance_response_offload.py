@@ -1,1 +1,1 @@
-../../../runtime/radiance/radiance_response_offload.py
+../radiance_response_offload.py

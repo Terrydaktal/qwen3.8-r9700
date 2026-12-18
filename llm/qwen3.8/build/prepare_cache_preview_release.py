@@ -1,1 +1,1 @@
-../../../runtime/radiance/prepare_cache_preview_release.py
+../prepare_cache_preview_release.py

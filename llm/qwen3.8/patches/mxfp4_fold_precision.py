@@ -1,1 +1,1 @@
-../../../runtime/radiance/mxfp4_fold_precision.py
+../mxfp4_fold_precision.py

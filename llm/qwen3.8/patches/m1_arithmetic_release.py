@@ -1,1 +1,1 @@
-../../../runtime/radiance/m1_arithmetic_release.py
+../m1_arithmetic_release.py

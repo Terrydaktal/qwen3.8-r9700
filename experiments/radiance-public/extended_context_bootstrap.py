@@ -1,1 +1,1 @@
-../../runtime/radiance/extended_context_bootstrap.py
+../../llm/qwen3.8/extended_context_bootstrap.py

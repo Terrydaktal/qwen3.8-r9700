@@ -1,1 +1,1 @@
-../../../runtime/radiance/patch_gdn_stable_softplus.py
+../patch_gdn_stable_softplus.py

@@ -8,7 +8,7 @@ from pathlib import Path
 
 BASE = Path(__file__).resolve().parent
 REPO = BASE.parent.parent
-RUNTIME = REPO / "runtime/radiance"
+RUNTIME = BASE
 MANIFEST = "snapshot-abi-chat-cache-v1.json"
 LAUNCHER = "launch_public_clean_snapshot_server.sh"
 FRONTEND = "pi-radiance-launch-helper"

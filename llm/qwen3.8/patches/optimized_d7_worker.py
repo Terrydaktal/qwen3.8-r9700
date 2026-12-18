@@ -1,1 +1,1 @@
-../../../runtime/radiance/optimized_d7_worker.py
+../optimized_d7_worker.py

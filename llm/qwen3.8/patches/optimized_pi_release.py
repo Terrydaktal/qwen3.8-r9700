@@ -1,1 +1,1 @@
-../../../runtime/radiance/optimized_pi_release.py
+../optimized_pi_release.py

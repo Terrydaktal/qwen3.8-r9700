@@ -1,1 +1,1 @@
-../../runtime/radiance/probe_attention_precision_repair.py
+../../llm/qwen3.8/probe_attention_precision_repair.py

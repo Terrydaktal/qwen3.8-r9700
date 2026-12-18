@@ -1,1 +1,1 @@
-../../../runtime/radiance/patch_streaming_snapshot.py
+../patch_streaming_snapshot.py

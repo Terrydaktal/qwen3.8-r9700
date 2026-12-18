@@ -1,15 +1,26 @@
-# Inference
+# Qwen3.8
 
-Inference contains the code that runs models on the R9700, the patches that change how they compute and resume requests, and the measurements used to qualify releases.
+This repository owns Qwen3.8 optimisations and correctness fixes for the R9700. Start with [building and qualification](docs/BUILDING.md) for the MXFP4 model and speculative draft.
 
-| Component | Start here | What it owns |
-| --- | --- | --- |
-| Qwen4 | [Native Radiance](radiance/qwen4/) · [2.10.1 build](runtime/radiance/qwen4-native/upstream-2.10.1/README.md) | IQ4R, DFlash2, response checkpoints, per-chat SQLite snapshots and streamed tool arguments |
-| Qwen3.8 | [vLLM and Radiance](radiance/qwen3.8/) · [Build and qualification](docs/BUILDING.md) | MXFP4, speculative decoding, numerical conformance and block snapshots |
-| Shared | [Contracts and release tooling](shared/) | Admission, release pairs, cache inspection and integration checks |
-| Other workers | [Vision and text embeddings](runtime/vision/) | CLIP, OCR, face analysis and sentence embeddings with a separate Python environment |
+```text
+llm/qwen3.8/          Engine patches, kernel and instrumentation indexes
+src/qwen_r9700_lab/  Conformance, cache and analysis modules
+experiments/         Correctness probes and performance drivers
+benchmarks/results/  Aggregate evidence for the tables below
+releases/            Versioned manifests and frozen release inputs
+tests/               Regression tests
+tools/               KFD captures, round timing analysis and report tools
+```
 
-[aimgr](https://github.com/Terrydaktal/aimgr) routes requests, arbitrates GPU access and provides the cache CLI. [Pi](docs/PI.md) is a client. This repository keeps the launch profiles and tests that connect them to the engines. See [ownership and deployment](docs/RELEASE_LAYOUT.md) for the source layout and [manager integration](docs/INFERENCE_MANAGER.md) for the service boundary.
+For the integrated CPU checks, place both Qwen checkouts alongside `aimgr`, `pi-client`, `image-inference` and `text-inference`. Run from the parent directory. The generated `inference/` directory is a compatibility view for testing.
+
+```sh
+python3 aimgr/tools/link_workspace.py --legacy
+cd inference
+uv run --frozen python -m pytest -q tests/test_coherence_release.py tests/test_coherence_readme.py
+```
+
+The release verifier checks the frozen 0.1.0 snapshot reader against its recorded digest. Development uses the reader in `src/qwen_r9700_lab/`.
 
 ## Qwen3.8 and the Coherence work
 
@@ -168,7 +179,7 @@ At a handover, the scheduler tries the highest-priority eligible chat first.
 Within the same priority, requests waiting at least 30 seconds go first, oldest
 first. Otherwise, the chat served least recently goes first. The waiting window
 shows who owns the GPU, and a chat's cached state can be parked in system RAM
-between turns. [Scheduler code](runtime/radiance/radiance_fair_scheduler.py)
+between turns. [Scheduler code](llm/qwen3.8/radiance_fair_scheduler.py)
 · [Pi setup and recovery](docs/PI.md) · [Cache inspection](#cache-inspection)
 
 ## Measurement scope
@@ -698,7 +709,7 @@ the GPU host. Run the launcher from your workspace. It authenticates the
 backend and starts it if needed.
 
 ```sh
-/path/to/vllm-coherence/scripts/pi-remote-qwen-radiance --remote user@gpu-host
+/path/to/pi-client/launchers/radiance/scripts/pi-remote-qwen-radiance --remote user@gpu-host
 ```
 
 Resume the latest conversation in that workspace with `--session last`.
@@ -706,7 +717,7 @@ Use `--no-backend-start` to open Pi while the launcher checks for a running
 backend in the background.
 
 ```sh
-/path/to/vllm-coherence/scripts/pi-remote-qwen-radiance --remote user@gpu-host --no-backend-start --session last
+/path/to/pi-client/launchers/radiance/scripts/pi-remote-qwen-radiance --remote user@gpu-host --no-backend-start --session last
 ```
 
 ## Pi
@@ -783,7 +794,11 @@ records its own fixture and worker identities.
 tools/                         Runtime packaging, launch tooling and audits
 releases/                      Versioned archive/image identities and inventories
 src/qwen_r9700_lab/             Conformance, references, logical state and diagnostics
-runtime/radiance/               Pinned serving release, runtime adapters and qualified kernels
+llm/qwen3.8/ and llm/qwen4/     Serving releases, runtime adapters and qualified kernels
+llm/shared/                     Snapshot operations, release checks and round analysis
+images/{clip,face,ocr}/         Image embeddings, face analysis and OCR
+text/                          Text embeddings
+runtime/python-workers/        Common HTTP server source and worker manifest
 experiments/radiance-public/    Build, benchmark, probe and replay drivers
   upstream-correctness/        Attributed upstream backports and component licenses
   rocr-poll-backoff/            CPU idle-wait repair and build recipe

@@ -1,1 +1,1 @@
-../../../../experiments/radiance-public/gdn_extreme_decay_reference.hip
+../../gdn_extreme_decay_reference.hip

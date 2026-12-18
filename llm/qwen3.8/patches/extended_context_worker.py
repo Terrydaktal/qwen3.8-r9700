@@ -1,1 +1,1 @@
-../../../runtime/radiance/extended_context_worker.py
+../extended_context_worker.py

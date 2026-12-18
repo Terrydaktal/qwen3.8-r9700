@@ -17,7 +17,12 @@ from cache_buffer_views import reader_variant
 
 def benchmark(block_size, count, repeats, raw):
     stock = cache.ChatStore.read_many
-    arms = {"copied_payload": stock, "buffer_view": reader_variant(stock)}
+    views = reader_variant(stock)
+    if views is stock:
+        from cache_buffer_views import substitute
+        stock = substitute(views,"data = decode_block(memoryview(encoded), expected_size)",
+                           "data = decode_block(encoded, expected_size)")
+    arms = {"copied_payload": stock, "buffer_view": views}
     report = {
         "scope": "synthetic storage read, decompression, SHA-256, destination copy",
         "python": platform.python_version(),

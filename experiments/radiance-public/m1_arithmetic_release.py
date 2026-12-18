@@ -1,1 +1,1 @@
-../../runtime/radiance/m1_arithmetic_release.py
+../../llm/qwen3.8/m1_arithmetic_release.py

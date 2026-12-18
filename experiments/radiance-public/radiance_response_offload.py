@@ -1,1 +1,1 @@
-../../runtime/radiance/radiance_response_offload.py
+../../llm/qwen3.8/radiance_response_offload.py

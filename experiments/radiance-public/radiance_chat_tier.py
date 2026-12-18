@@ -1,1 +1,1 @@
-../../runtime/radiance/radiance_chat_tier.py
+../../llm/qwen3.8/radiance_chat_tier.py

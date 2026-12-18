@@ -1,1 +1,1 @@
-../../../runtime/radiance/attention_precision.py
+../attention_precision.py

@@ -1,1 +1,1 @@
-../../../tools/qwen_release.py
+../../shared/releases/qwen_release.py

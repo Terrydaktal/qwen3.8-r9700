@@ -1,1 +1,1 @@
-../../runtime/radiance/stock_gdn_scan_kernel.py
+../../llm/qwen3.8/stock_gdn_scan_kernel.py

@@ -1,1 +1,1 @@
-../../../runtime/radiance/qualified_speed_release.py
+../qualified_speed_release.py

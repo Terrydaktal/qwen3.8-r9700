@@ -1,1 +1,1 @@
-../../../runtime/radiance/prepared_prefill_scan.py
+../prepared_prefill_scan.py

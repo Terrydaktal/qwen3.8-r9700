@@ -1,1 +1,1 @@
-../../../runtime/radiance/prefill_attention_alignment.py
+../prefill_attention_alignment.py

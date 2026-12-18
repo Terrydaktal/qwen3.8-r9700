@@ -16,6 +16,8 @@ def substitute(method, original, replacement):
 
 
 def reader_variant(read_many):
+    if "data = decode_block(memoryview(encoded), expected_size)" in inspect.getsource(read_many):
+        return read_many
     # stream.read() owns immutable bytes. The decoder already accepts this
     # buffer protocol through struct, Zstandard, and SHA-256. Only slicing a
     # bytes object materializes another raw payload.

@@ -1,1 +1,1 @@
-../../runtime/radiance/build_mxfp4_dispatch.py
+../../llm/qwen3.8/build_mxfp4_dispatch.py

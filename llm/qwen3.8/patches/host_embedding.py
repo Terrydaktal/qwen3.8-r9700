@@ -1,1 +1,1 @@
-../../../runtime/radiance/host_embedding.py
+../host_embedding.py

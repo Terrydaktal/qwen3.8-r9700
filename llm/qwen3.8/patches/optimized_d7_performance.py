@@ -1,1 +1,1 @@
-../../../runtime/radiance/optimized_d7_performance.py
+../optimized_d7_performance.py
