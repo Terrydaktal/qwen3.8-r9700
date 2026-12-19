@@ -15,6 +15,7 @@ from analyze_release_timings import analyze, measure_round_windows, measure_work
 from render_current_tables import (
     commit_marker,
     current_stage_profile,
+    render_cache_state_equivalence,
     render_chained_workload_results,
     render_prefill_speed,
     render_stage_profile_table,
@@ -37,22 +38,34 @@ def test_readme_is_current_only_and_matches_committed_measurements():
         assert f"| {context} | {row['generated_tokens']:,} | **{row['post_first_tokens_per_second']:.2f}** |" in highlights
     assert november["candidate_manifest_sha256"][:8] in highlights
     assert f"{november['measurement_date']} isolated candidate" in readme
-    assert f"rerun status: `{november['workload_capture']['chain_status']}`" in readme
-    assert "JSON request reached a natural stop and failed the format check" in readme
-    assert "exposed no separate reasoning channel" in readme
+    assert f"The suite reported `{november['workload_capture']['coding_status']}`" in readme
+    assert "A separate JSON format check failed" in readme
+    assert "Prefill and speculative decode equivalence" in readme
+    for term in ("Pi ", "pi-client", "aimgr", "Qwen4", "Compaction", "chat handover", "snapshot replacement"):
+        assert term not in readme
     assert "0/3,863 timed rounds at least 90 ms" in readme
     assert "Their cause remains unattributed" in readme
     assert "benchmarks/results/retained-20261126/round-records.json" in readme
     assert "20/20 cases passed, with byte-exact hidden rows 608/608 and exact full BF16 logits 608/608" in readme
-    assert "2,528/2,528" in readme and "17/17 checks" in readme
     assert "618 / 961 / 760 complete M8 cycles" in readme
     assert "| Compiled M1 → compiled M8 | 320/320 | 320/320 · 320/320 |" in readme
     assert "| **26. Estimated runtime overhead** | 2.524 / 2.403 / 2.601 (estimate) |" in readme
-    assert "326,160 input; 307,342 cached; 512 generated" in readme
-    assert "The old-policy negative control did not reproduce repeated allocator preemption" in readme
-    assert "3/3 cycles retained one published generation and left the other chat unchanged" in readme
     assert "| 60,000 tokens | **32.86 s** | **1,826** | 33.27 s | 2 |" in readme
     assert "| 200,000 tokens | **198.97 s** | **1,005** | 199.66 s | 2 |" in readme
+
+
+def test_supplemental_reports_retain_lifecycle_and_chained_workload_evidence():
+    data = json.loads((ROOT / "benchmarks/results/coherence-current.json").read_text())
+    november = json.loads((ROOT / data["candidate_measurement"]).read_text())
+    chain = "\n".join(render_chained_workload_results(candidate=november))
+    assert f"rerun status: `{november['workload_capture']['chain_status']}`" in chain
+    assert "invalid JSON" in chain
+    assert "No separate reasoning channel was exposed" in chain
+    lifecycle = "\n".join(render_cache_state_equivalence(data, november))
+    assert "2,528/2,528" in lifecycle and "17/17 checks" in lifecycle
+    assert "326,160 input; 307,342 cached; 512 generated" in lifecycle
+    assert "The old-policy negative control did not reproduce repeated allocator preemption" in lifecycle
+    assert "3/3 cycles retained one published generation and left the other chat unchanged" in lifecycle
 
 
 def test_october_baseline_retains_its_own_measurement_provenance():

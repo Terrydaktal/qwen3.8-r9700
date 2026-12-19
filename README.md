@@ -1,75 +1,41 @@
-# Qwen3.8
+# Qwen3.8 kernel optimisations for the Radeon AI PRO R9700
 
-This repository owns Qwen3.8 optimisations and correctness fixes for the R9700. Start with [building and qualification](docs/BUILDING.md) for the MXFP4 model and speculative draft.
+This repository optimises Qwen3.8-27B prefill and speculative decoding on a
+single 32 GiB AMD Radeon AI PRO R9700 (RDNA4, `gfx1201`). It contains the
+Radiance kernel changes, numerical reference checks and GPU traces used to
+measure their impact.
 
-```text
-llm/qwen3.8/          Engine patches, kernel and instrumentation indexes
-src/qwen_r9700_lab/  Conformance, cache and analysis modules
-experiments/         Correctness probes and performance drivers
-benchmarks/results/  Aggregate evidence for the tables below
-releases/            Versioned manifests and frozen release inputs
-tests/               Regression tests
-tools/               KFD captures, round timing analysis and report tools
-```
+[Kernel sources](llm/qwen3.8/kernels/) · [Numerical results](#current-numerical-results) · [Stage timings](#compiled-backend-stages) · [Benchmarks](#benchmarks) · [Build and verification](#build-and-verification)
 
-For the integrated CPU checks, place both Qwen checkouts alongside `aimgr`, `pi-client`, `image-inference` and `text-inference`. Run from the parent directory. The generated `inference/` directory is a compatibility view for testing.
+## What changed
 
-```sh
-python3 aimgr/tools/link_workspace.py --legacy
-cd inference
-uv run --frozen python -m pytest -q tests/test_coherence_release.py tests/test_coherence_readme.py
-```
+- **Matrix multiplication and quantisation.** Guarded GEMM dispatch selects
+  optimised MXFP4 kernels for supported shapes. Fused normalisation and FP8
+  encoding reduce intermediate memory traffic.
+- **Gated DeltaNet (GDN).** Tiled prefill processes the input in blocks.
+  Corrections to convolution, recurrence and intermediate rounding keep the
+  tested hidden states consistent across prefill and decode.
+- **Attention.** Repairs to rotary position encoding and attention arithmetic
+  align single-token decode (M1) with eight-row speculative verification (M8)
+  in eager and compiled execution. [Arithmetic contract](docs/M1_ARITHMETIC_CONTRACT.md)
+- **Target head.** Global-512 ranks the vocabulary using INT2 scores, then
+  recomputes the best 512 candidates in BF16. This reduces the work in the
+  output projection at the cost of approximate candidate selection.
+  [Latency and recall](#global-512-target-head)
+- **Memory placement.** Pinned host embeddings leave more VRAM for the KV
+  cache. The capacity test processed a 327,888-token prompt and generated
+  64 tokens on one card. [Embedding storage](docs/BUILDING.md#experimental-host-embedding-storage)
 
-The release verifier checks the frozen 0.1.0 snapshot reader against its recorded digest. Development uses the reader in `src/qwen_r9700_lab/`.
+## Benchmark configuration
 
-## Qwen3.8 and the Coherence work
-
-Coherence builds on Radiance and GGZ14's RDNA4 work. Its goal is to preserve the
-quantized model's outputs and committed state across optimized inference,
-speculation and cache reuse. The arithmetic contract specifies the weight,
-activation and KV quantization separately. [Arithmetic contract](docs/M1_ARITHMETIC_CONTRACT.md)
-
-- **327,952 tokens on one R9700.** Pinned host embeddings free VRAM for a
-  larger KV cache. The authenticated Pi profile completed a cold **327,888-token
-  prompt plus 64 speculative output tokens** and published all **407** expected
-  snapshot blocks on clean shutdown. [Context qualification](docs/BUILDING.md#327952-token-authenticated-pi-lane)
-- **Numerical repairs.** Align ordinary one-token decoding (M1), eight-row
-  speculative verification (M8), prefill, and eager and compiled execution.
-  Repairs cover GDN convolution and recurrent state, attention and intermediate
-  rounding. [Eager-M1 repair audit](docs/eager-m1-followup-audit.md)
-- **Checked performance improvements.** Guarded GEMM dispatch, fused
-  normalization and FP8 encoding, and tiled GDN prefill retain the tested
-  arithmetic. The default Global-512 head ranks the full INT2 score row and
-  reranks 512 candidates with BF16. The full BF16 comparison head scores the
-  full vocabulary. [Head comparison](#global-512-target-head)
-- **Persistent Pi sessions.** Resume from compatible GPU, RAM or disk state.
-  Transactional compaction carries forward the active task, and live telemetry
-  shows cache reuse, prefill and GPU scheduling. [Pi features](#what-changes-in-pi)
-- **Reusable verification.** Locate the first difference using forced-token
-  replay, logical-state comparison, independent operator checks and injected
-  faults. The checks distinguish execution agreement from independent numerical
-  evidence. [Verification scope](docs/VERIFICATION.md)
-
-The November candidate's four execution comparisons matched all **320 full
-decode-logit vectors** and the prefill prediction in each pair. Prefill and fresh
-M8 also matched full hidden and BF16-logit vectors at **2,320 sampled positions**.
-The checks cover finite fixtures. Arbitrary-input equivalence and the approximate
-Global-512 head's completeness remain open. [Current numerical results](#current-numerical-results)
-· [Independent M1 methodology](docs/eager-m1-all-stages-audit.md)
-
-| Current supported setup | What it runs |
+| Component | Configuration |
 | --- | --- |
-| GPU and host | **One AMD Radeon AI PRO R9700, 32 GiB VRAM**, RDNA4 / `gfx1201`, Linux x86-64 |
-| Context window | **327,952 total tokens**, including the prompt and generated output |
-| Target model | **Qwen3.8-27B-Uncensored-MXFP4-awq**, with MXFP4 weights |
-| Speculative drafter | **Qwen3.8-27B-DFlash2-FP8**, with up to seven proposed tokens checked in an eight-row target pass (D7 / M8) |
-| Coding agent | **[Pi](https://github.com/earendil-works/pi) 0.84.2**, with runtime patches and extensions from `pi-client` |
-| Serving precision | MXFP4 weights, FP8 activation and KV-cache quantization, with BF16/FP32 arithmetic where specified by the implementation |
-
-[Quick start](#quick-start) · [Pi setup](#pi) · [Benchmarks](#benchmarks)
-· [Verification](docs/VERIFICATION.md) · [Architecture](docs/ARCHITECTURE.md)
-· [Pi features](#what-changes-in-pi) · [Development](docs/DEVELOPMENT.md)
-· [Releases](https://github.com/Terrydaktal/vllm-coherence/releases)
+| GPU | AMD Radeon AI PRO R9700, 32 GiB VRAM, Linux x86-64 |
+| Target | `Qwen3.8-27B-Uncensored-MXFP4-awq` |
+| Drafter | `Qwen3.8-27B-DFlash2-FP8` |
+| Decode | Up to seven DFlash proposals per eight-row target pass (D7 / M8) |
+| Precision | MXFP4 target weights, FP8 activations and KV cache, BF16 and FP32 arithmetic by operator |
+| Context capacity | 327,952 tokens including generated output |
 
 <!-- COHERENCE_BENCHMARK_SUMMARY -->
 One R9700 ran the same coding task at three starting context lengths on the 2026-11-26 isolated candidate `621b999a`.
@@ -80,115 +46,44 @@ One R9700 ran the same coding task at three starting context lengths on the 2026
 | 60K | 7,402 | **109.09** | 154.85 | 40.54 ms |
 | 200K | 5,074 | **102.84** | 131.47 | 49.99 ms |
 
-The slowest of 3,863 timed coding rounds took 52.214 ms. Separate cold-prefill runs averaged 32.86 s at 60K and 198.97 s at 200K. [Full benchmark tables](#benchmarks) · [Cold-prefill and cache results](benchmarks/results/retained-20261126/REPORT.md)
+The slowest of 3,863 timed coding rounds took 52.214 ms. Separate cold-prefill runs averaged 32.86 s at 60K and 198.97 s at 200K. [Full benchmark tables](#benchmarks) · [Cold-prefill measurements](benchmarks/results/retained-20261126/REPORT.md)
 <!-- /COHERENCE_BENCHMARK_SUMMARY -->
 
-## Upstream foundations
+## Build and verification
 
-Coherence is a downstream fork of **magiccodingman's Radiance**. That Radiance
-line builds on **StillDeadcode's Radiance and libr4d**, and incorporates
-**GGZ14's MXFP4/W4A8 work**. These projects in turn use vLLM and the AMD software
-stack. Coherence preserves their attribution and adds its own repair,
-verification and session work on top.
+1. Build the changed kernels in the pinned Radiance image using the
+   [build drivers](docs/BUILDING.md). Obtain the target and drafter weights
+   separately.
+2. Check the affected operators against independent references on an isolated
+   GPU. Exercise boundary shapes, state updates and graph replay.
+   [Operator checks](docs/eager-m1-all-stages-audit.md)
+3. Replay identical tokens through eager and compiled M1 and M8. Compare
+   hidden states and logits with the full BF16 head before evaluating
+   Global-512 candidate recall.
+4. Measure throughput without instrumentation. Use matched GPU traces to
+   attribute time to kernels, including the cost of tracing in the analysis.
+   [Timing methodology](docs/STAGE_TIMING.md)
 
-| Upstream project | What Coherence builds on |
+| Source | Purpose |
 | --- | --- |
-| [vLLM](https://github.com/vllm-project/vllm) | Model execution, serving API, scheduling, paged KV cache and speculative-decoding integration |
-| [StillDeadcode's Radiance](https://codeberg.org/StillDeadcode/vllm-radiance) and [libr4d](https://codeberg.org/StillDeadcode/libr4d) | Original Radiance runtime and hand-written RDNA4 attention, GDN and other GPU kernels |
-| [GGZ14 / Brian's MXFP4 work](https://github.com/GGZ14/vllm-mxfp4) | MXFP4/W4A8 kernels and performance optimizations, inherited through Radiance and selectively backported here |
-| [magiccodingman's Radiance](https://github.com/magiccodingman/vllm-radiance) | Coherence's direct source and image base: pinned vLLM/ROCm integration, reviewed backports and deployment work |
-| [ROCm](https://github.com/ROCm/rocm-systems), [AMD PyTorch](https://github.com/ROCm/pytorch), [AMD Triton](https://github.com/ROCm/triton), [AITER](https://github.com/ROCm/aiter) and [FLA](https://github.com/fla-org/flash-linear-attention) | GPU runtime, tensor execution, compilers and underlying operator implementations |
-| [Qwen](https://github.com/QwenLM), [DFlash](https://github.com/z-lab/dflash) and the target/drafter checkpoint authors | Model architecture, weights and speculative-decoding method; weights are obtained separately |
-| [Pi](https://github.com/earendil-works/pi) | The coding agent, terminal interface, provider API and extension system |
+| [Kernels](llm/qwen3.8/kernels/) | MXFP4, GDN, draft and target heads |
+| [Patches](llm/qwen3.8/patches/) | Arithmetic repairs and dispatch changes |
+| [Build drivers](llm/qwen3.8/build/) | Compile and package kernel variants |
+| [Diagnostic probes](llm/qwen3.8/instrumentation/diagnostic/) | Compare attention and M1 outputs against references |
+| [Experiments](experiments/radiance-public/) | Benchmark, trace and replay drivers |
+| [Numerical profiles](configs/profiles/) | Precision and rounding contracts |
+| [Measurements](benchmarks/results/retained-20261126/) | Aggregate timings, stage traces and numerical comparisons |
 
-This repository's first commit imports the unchanged Radiance 1.0.16 source
-from upstream commit `f295b9ef51ad413a68e4192371e0377741a354ce`. Later commits
-group Coherence's additions by feature. Backports include DFlash RNG separation,
-the Triton RoPE rounding repair and GGZ14's startup fix that defers INT2 drafter
-head packing until the shared weights are ready. [Attribution and source pins](ATTRIBUTION.md)
-· [Inherited Radiance README](docs/upstream/RADIANCE-README.md)
-· [Archived Radiance Dockerfile](https://github.com/Terrydaktal/vllm-coherence/blob/3cbf9c17e8cef4736563c8ddab514b6874fd96ad/Dockerfile)
+## Upstream kernels
 
-## What changes in Pi
-
-The Pi integration is a substantial part of Coherence. It connects the agent's
-interface and session lifecycle to the backend's cache and scheduler, so users
-can see what their chat is doing and resume work with compatible cached state.
-
-### Live status in the terminal
-
-| Feature | What you see |
-| --- | --- |
-| Context counter | Used tokens / total capacity, with thousands separators and a percentage. Fresh streamed usage updates it before the answer is saved; checkpoint generation also counts its growing output. After compaction, a prepared prompt estimate is identified until current provider usage arrives. The workspace, counters, temperatures and model form one continuous footer that wraps to the terminal width. |
-| Per-chat cache counters | `VRAM` and `RAM` show available cached context; `Disk` shows verified tokens saved to disk; `Cold` estimates tokens that must be recomputed. Disk backup can overlap GPU/RAM residency, so these four figures are not a partition to add together. |
-| Shared hardware monitoring | GPU junction temperature, edge temperature and fan percentage, then used / total VRAM in GiB, Pi's input/output/cache usage figures and model name. One shared probe serves multiple windows: hardware readings update every second, cache/scheduler metadata every 0.5 seconds. |
-| Specific working spinner | One line updates through request preparation, admission, GPU queueing, RAM allocation, cache-bank handover, cache updates, reusable-context checks, snapshot loading, prefill and first output. Tools and continuation preparation also have timed states. Queued chats identify the blocking chat when telemetry is available. The line refreshes every 100 ms using the existing shared telemetry reader; normal generation retains its rate display. |
-| Honest generation rates | A three-second rolling rate followed by the average, latest round time, three-second acceptance, token counts, time to first data and elapsed time. Generation and compaction displays refresh every 100 ms from shared telemetry. Time spent waiting for another chat is excluded from generation rates; missing reasoning counts are omitted. |
-| Tool-call visibility | Token usage continues updating while tool arguments are buffered. `generating edit arguments` and `applying edit` distinguish model work from tool execution, with an execution timer. Tool-continuation preparation remains visible until the next request. |
-| Backend error details | Failed requests automatically collect bounded backend and connection evidence. `Ctrl+O` expands the recorded traceback, container state, host boot identity and disk-space evidence when available; `/backend-error` repeats the lookup. |
-| Backend control | `/backend status`, `/backend start` and `/backend stop` show shared backend state and timed startup/shutdown stages. Stop drains active requests and flushes cached tails. |
-| Sampling settings | `/sampling` shows configured temperature, top-p and top-k, and the settings observed on the latest request when available. |
-| Loaded tools | `/tools` lists registered tool names, descriptions and enabled status from the current Pi session, without a model request. |
-
-Unavailable telemetry is reported as unavailable rather than presented as zero
-cached tokens or an invented explanation for a wait.
-
-### Compaction, snapshots and history
-
-| Feature | What Coherence adds |
-| --- | --- |
-| Transactional compaction | Manual and automatic compaction preserve the original transcript and replace active context after the checkpoint passes section, completion-marker and finish-status checks. Checkpoint prompts reuse the unchanged token prefix, and checkpoint output can use the remaining context capacity. `Esc` cancels. `Alt+C` explicitly accepts the exact partial summary already generated. |
-| Interrupted answers | Received Qwen thinking and prose survive cancellation in the session and active history. Unfinished tool calls remain archival records and never execute. |
-| Compaction during generation | With automatic compaction enabled and the default 16,384-token reserve, streamed usage triggers compaction at **311,568 tokens** in the 327,952-token window. Pi saves received thinking and prose before generating a checkpoint. It resumes the task after the checkpoint commits. Cancellation or failure leaves the received answer saved. [Threshold and recovery details](docs/COMPACTION_MEMORY.md#automatic-compaction-during-generation) |
-| Working-state continuity | Checkpoints lead with the current objective, latest correction and unfinished action, preserve an incremental decision/constraint ledger, and carry bounded source excerpts, tool-outcome pointers and fresh Git state. An atomic recent tail keeps tool calls with results; `pi_session_search` recovers older evidence. No extra model call or background GPU work. [Memory design and limits](docs/COMPACTION_MEMORY.md). |
-| Purge earlier thinking | `/purge-thinking` excludes current thinking from future prompts and compaction while retaining thinking generated afterward. Its cutoff is saved per chat branch; prose, tools and the original transcript are preserved. `/purge-thinking status` shows the policy. |
-| Select active context | `/context` selects messages, turns or ranges to exclude or restore, with an exact CPU-tokenized preview. Changes apply to ordinary requests and checkpoints; the original transcript remains intact. Tool calls and results stay paired. |
-| Visible compaction steps | An in-place progress display times prompt preparation, queueing, cache loading, prefill, checkpoint generation, validation, tail flush, commit and cleanup. Checkpoint generation shows tokens, three-second and post-first average t/s, round time and three-second acceptance. The completed compaction entry retains total elapsed time. Typed editor input survives compaction. |
-| Snapshot restore | Cache identity binds the chat, compaction generation, exact prefix and runtime compatibility. Compatible state can be reused from GPU, RAM or compressed disk snapshots; only the missing suffix needs prefill. |
-| Response-end reuse | DFlash retains the exact processed response end, including target/drafter KV and matching GDN/convolution state. An unchanged next prompt reuses the partial block too, avoiding the inherited extra-block replay. Ownership transfers to the continuation, and optional historical GDN snapshots release space under allocation pressure. An emitted but unprocessed token still needs processing. [State contract and verification](docs/RESPONSE_END_CACHE.md). |
-| Generated-token history | Unchanged chat turns retain the exact tokens previously generated, avoiding multi-thousand-token replay when re-encoding identical text produces different IDs. Unchanged history is checked before tokenization and only the new rendered suffix is encoded. Strict history, delivered-output, full tokenizer-backend, template and decoded-text checks guard reuse; edited or unsupported inputs use canonical rendering. This preserves generated history rather than promising equality to full-history text re-encoding. [Continuation contract and private journal](docs/CACHE_ROUND_DIAGNOSTICS.md#generated-token-continuation). |
-| Less disk rewriting | Immutable blocks are reused and the changing tail stays in memory. It normally flushes after about 8,192 new tokens, and on explicit flush, RAM eviction, successful compaction and clean shutdown. The previous complete disk head remains valid until its replacement is verified. |
-| Cleanup across compactions | A committed compaction supersedes the old generation, retires its snapshots and prevents stale requests from bringing it back. Cleanup failures are reported and retried. The superseded GPU bank is discarded without parking the obsolete generation in RAM. |
-| Inspectable cache storage | The live cache dashboard reads shared telemetry every 100 ms and shows each chat's residency, context coverage, disk size and checkpoint state. Disk inventory refreshes separately. Lifetime disk traffic includes recorded writes from deleted chats; synthetic test chats can be purged. |
-| Project-local history | Model-neutral transcripts live in the workspace's `.pi/sessions`; `--session last` resumes its latest chat. Transcript reuse across models is separate from model-specific KV-cache compatibility. |
-| Searchable original history | `pi_session_search` (provided by [`pi-search-tools`](https://github.com/Terrydaktal/pi-search-tools)) retrieves bounded excerpts from original JSONL messages, including history removed by compaction. A lean CPU SQLite index keeps word positions and source offsets without another transcript-text copy. The current branch is the default; other project sessions and alternate branches require explicit scope. [Search and storage contract](https://github.com/Terrydaktal/pi-search-tools/blob/main/docs/SESSION_SEARCH.md). |
-| Persistent plans and planning mode | `manage_task_plan` maintains the objective, step status, relevant files and constraints as structured session state. Pi restores it after compaction without repeated plan-file reads. `/plan` toggles read-only investigation; `/plan execute` resumes implementation. [Commands and limits](docs/PLAN_MODE.md). |
-| Working-state restoration | Compaction restores bounded source evidence, fresh Git state, up to five relevant files and recorded task handles, prioritizing unfinished work. Loaded instructions stay in the system prompt; historical process handles remain unverified. [Restoration contract](docs/COMPACTION_MEMORY.md). |
-| Bounded tool output with retrieval | Large tool results get compact context views while their original available text remains in a SHA-256-verified archive. `rehydrate_tool_result` retrieves line ranges or literal-match excerpts, preserving matches ahead of context under its limits. [Archive and retrieval contract](docs/TOOL_REHYDRATION.md). |
-| Reproducible local/remote setup | The launcher installs and checks the patched Pi runtime, loads the operating prompt and extensions, and automatically reserves a free SSH forwarding port. A custom search extension can supply a VM-specific tool. |
-| Reusable startup warmup | A warmup receipt binds the running container and release identity. Valid receipts avoid repeating warmup when resuming another chat; missing or changed identities require verification. |
-
-### Two chats sharing one GPU
-
-`/priority` shows the chat's setting. It defaults to `0` and is saved per chat.
-Changing an idle chat's priority takes effect when it next queues a model request.
-
-| Setting | When the waiting chat gets the GPU | GPU ownership during its tool calls |
-| --- | --- | --- |
-| `/priority 0` | Waits for a response boundary with another priority-0 chat. Waits through the whole answer while a higher-priority chat holds the GPU. | Normally gets two seconds for the tool to return before another priority-0 chat can take over. |
-| `/priority 1` | Takes over from priority 0 as soon as its current model response ends. If that response ends in a tool call, priority 1 skips priority 0's two-second grace. The tool can keep running. | Holds the GPU against priority 0 until the whole answer finishes. Another priority-1 chat can take over under the equal-priority rules below. |
-| `/priority 2` | Can pause a priority-0 or priority-1 response at the next safe GPU step, even mid-sentence. The paused response can resume when it gets the GPU back. | Holds the GPU against priorities 0 and 1 until the whole answer finishes. |
-
-A **model response** ends when the model finishes its output or hands off to a
-tool. The **whole answer** includes the tools and any model responses that follow.
-Chats at the **same priority** always wait for the current model response to end.
-At a tool boundary, the active chat usually gets two seconds for its tool to
-return and continue. A longer tool gives a waiting chat a chance to run.
-
-At a handover, the scheduler tries the highest-priority eligible chat first.
-Within the same priority, requests waiting at least 30 seconds go first, oldest
-first. Otherwise, the chat served least recently goes first. The waiting window
-shows who owns the GPU, and a chat's cached state can be parked in system RAM
-between turns. [Scheduler code](llm/qwen3.8/radiance_fair_scheduler.py)
-· [Pi setup and recovery](docs/PI.md) · [Cache inspection](#cache-inspection)
-
-## Measurement scope
-
-The tables below use the isolated 26 November 2026 worker `621b999a` on
-one Radeon AI PRO R9700. The October release and earlier November candidate
-comparisons are in the benchmark report. Each cache-path row identifies its
-capture so readers can see which builds and conditions it covers.
-[November candidate report](benchmarks/results/retained-20261126/REPORT.md).
+These changes build on [magiccodingman's Radiance](https://github.com/magiccodingman/vllm-radiance),
+which incorporates [StillDeadcode's Radiance](https://codeberg.org/StillDeadcode/vllm-radiance),
+[libr4d](https://codeberg.org/StillDeadcode/libr4d) and
+[GGZ14's MXFP4/W4A8 kernels](https://github.com/GGZ14/vllm-mxfp4).
+The implementation uses [vLLM](https://github.com/vllm-project/vllm) on
+[ROCm](https://github.com/ROCm/rocm-systems) with
+[DFlash](https://github.com/z-lab/dflash) speculative decoding.
+[Source revisions and credits](ATTRIBUTION.md) · [Licences](LICENSE)
 
 <!-- COHERENCE_CURRENT_RESULTS -->
 ## Current numerical results
@@ -206,7 +101,7 @@ Against stock release arithmetic on the same fixture, candidate compiled M8 matc
 
 ## Compiled backend stages
 
-Measured on 2026-11-26 using the compiled Global-512 candidate on an isolated worker. Sampling uses temperature 1.0, top-p 0.95 and top-k 40. Context labels are starting prefixes 0K, the private 60K Pi fixture, and the public synthetic 200K fixture. Each context ran a natural warmup followed by clean control, trace, and clean control; each arm generated 6,248 / 7,402 / 5,074 tokens respectively. Generated-token hashes and accepted-token schedules matched. The stage means retain 618 / 961 / 760 complete M8 cycles (0K / 60K / 200K), and controls use exactly those same decode indices. The shared suite has a nominal 1,152-call trace budget after 64 warmup calls, plus one closing boundary per 128-call chunk; only complete eight-row target cycles enter the stage means. Each chunk's closing boundary and first two trace-activation cycles are excluded; natural EOS can end the capture earlier. Trace setup/export boundaries and incomplete or inconsistent trace inventories are excluded by structure, never by duration; complete native round logs retain all rounds and stalls. GPU activity timestamps supply the stage times; CPU annotations, Python hooks and export time are excluded. No per-stage event probes or forced-token replay are used. The measured tracing slowdown was 2.659 / 2.548 / 2.448 ms per retained round; it is reported separately and is **not charged to row 26**. Row 26 is the clean control mean minus the union of GPU activity intervals. This remains an estimate: tracing can indirectly affect clocks and scheduling. Overlap is counted once in the total. The header identifies the measured source commit. The capture retains its original checkout and source identities. [Capture and source identities](benchmarks/results/retained-20261126/stage-detail.json) · [method and uncertainty](docs/STAGE_TIMING.md).
+Measured on 2026-11-26 using the compiled Global-512 candidate on an isolated worker. Sampling uses temperature 1.0, top-p 0.95 and top-k 40. Context labels are starting prefixes 0K, the private 60K fixture, and the public synthetic 200K fixture. Each context ran a natural warmup followed by clean control, trace, and clean control; each arm generated 6,248 / 7,402 / 5,074 tokens respectively. Generated-token hashes and accepted-token schedules matched. The stage means retain 618 / 961 / 760 complete M8 cycles (0K / 60K / 200K), and controls use exactly those same decode indices. The shared suite has a nominal 1,152-call trace budget after 64 warmup calls, plus one closing boundary per 128-call chunk; only complete eight-row target cycles enter the stage means. Each chunk's closing boundary and first two trace-activation cycles are excluded; natural EOS can end the capture earlier. Trace setup/export boundaries and incomplete or inconsistent trace inventories are excluded by structure, never by duration; complete native round logs retain all rounds and stalls. GPU activity timestamps supply the stage times; CPU annotations, Python hooks and export time are excluded. No per-stage event probes or forced-token replay are used. The measured tracing slowdown was 2.659 / 2.548 / 2.448 ms per retained round; it is reported separately and is **not charged to row 26**. Row 26 is the clean control mean minus the union of GPU activity intervals. This remains an estimate: tracing can indirectly affect clocks and scheduling. Overlap is counted once in the total. The header identifies the measured source commit. The capture retains its original checkout and source identities. [Capture and source identities](benchmarks/results/retained-20261126/stage-detail.json) · [method and uncertainty](docs/STAGE_TIMING.md).
 
 The benchmark ran the isolated November worker `621b999abb59` at context capacity 327,952. The header identifies the captured base commit and measured worker overlay. [Candidate report](benchmarks/results/retained-20261126/REPORT.md).
 
@@ -256,50 +151,16 @@ Each **set/order** pair means the same top-20 token set, followed by the same ra
 
 Fusion still permits correctness instrumentation: a diagnostic kernel can expose intermediate values, and fused outputs can be compared with an unfused reference. The normal GPU profile measures the combined kernel. Internal probes or splitting the kernel can change its performance, so those measurements are not an additive breakdown of the production kernel's time.
 
-### Cache-state equivalence and prefill/restore timings
+### Prefill and speculative decode equivalence
 
-The isolated 2026-11-26 candidate covers fresh prefill/decode equality, cache-boundary replay, tool continuation and restarted disk restore. Additional paths retain the dates and scopes of their earlier measurements. Incomplete candidate probes include pressure (`FAIL`). Both candidate pressure requests finished. The old-policy negative control did not reproduce repeated allocator preemption, so the wider comparison remains incomplete. [2026-11-26 candidate lifecycle](benchmarks/results/retained-20261126/lifecycle.json).
+The replay compares hidden states and full BF16 logits at identical token positions. Separate uninstrumented runs measure prefill speed below.
 
-| State / execution comparison | Workload and cache coverage | Correctness evidence | Measured speed / latency | Capture |
+| Execution paths | Input | Exact comparisons | Timing | Evidence |
 | --- | --- | --- | --- | --- |
 | Short cold prefill ↔ fresh M8 decode history | Cold prompt rows around 127/128, 255/256, 1,023/1,024, 1,647/1,648 and 3,296 | 20/20 cases passed, with byte-exact hidden rows 608/608 and exact full BF16 logits 608/608 | Vector replay not separately timed | [2026-11-26 candidate](benchmarks/results/retained-20261126/REPORT.md) |
 | Cold prefill ↔ fresh M8 decode history | 1,651-token prefix + 1,000 forced-token positions | Byte-exact hidden rows 1,000/1,000; exact full BF16-logit rows 1,000/1,000; identical top-1 1,000/1,000 | Not separately benchmarked | [2026-11-26 candidate](benchmarks/results/retained-20261126/REPORT.md) |
 | Cold prefill ↔ fresh M8 decode history | 60,000-token prefix + 1,000 forced-token positions | Byte-exact hidden rows 1,000/1,000; exact full BF16-logit rows 1,000/1,000; identical top-1 1,000/1,000 | Vector replay not separately timed; current cold-prefill speeds below | [2026-11-26 candidate](benchmarks/results/retained-20261126/REPORT.md) |
 | Cold prefill ↔ fresh M8 decode history | 200,000-token prefix + 320 forced-token positions | Byte-exact hidden rows 320/320; exact full BF16-logit rows 320/320; identical top-1 320/320 | Vector replay not separately timed; current cold-prefill speeds below | [2026-11-26 candidate](benchmarks/results/retained-20261126/REPORT.md) |
-| Warm coding ↔ cold coding | The same natural-stop workload at 0K / 60K / 200K starting context | 3/3 exact outputs. 6,248 / 7,402 / 5,074 generated tokens | Throughput and first data in the coding table | [2026-11-26 coding capture](benchmarks/results/retained-20261126/REPORT.md#coding-and-chained-requests) |
-| Cached continuation ↔ fresh execution | 60,208-token prompt, comparison from position 57,680; 256- and 1,024-token chunk boundaries | Byte-exact hidden rows 2,528/2,528; 17/17 checks including 128-token greedy and sampled replay, native and forced graph/KV boundaries, and sampled cancellation with a waiter | Paths not separately timed | [2026-11-26 candidate](benchmarks/results/retained-20261126/REPORT.md) |
-| Natural, raw, compressed and damaged disk checkpoints ↔ cold controls | 164, 1,684 context tokens; 0 tokens reused after damage | 4/4 exact 64-token outputs | Paths not separately timed | [2026-11-26 candidate](benchmarks/results/retained-20261126/REPORT.md) |
-| Cached tool continuation across GPU/RAM handover ↔ cold controls | 256- and 1,648-token prefixes; resident GPU and parked RAM paths; 267, 1,659 tokens reused | 4/4 exact 64-token continuations | Paths not separately timed | [2026-11-26 candidate](benchmarks/results/retained-20261126/REPORT.md) |
-| Response-end state copy ↔ source state | 48 GDN layers, 576 state/history checks and 144 physical-page copies | 720/720 byte-exact copies across 1,450,967,040 bytes checked. Status `PASS_FOR_BYTE_PRESERVATION_ONLY`. | Instrumented byte-copy check | [2026-11-26 candidate lifecycle](benchmarks/results/retained-20261126/lifecycle.json) |
-| Resident GPU reuse across block/response boundaries | 1,657, 1,675, 1,719, 3,307, 3,325, 3,369 input tokens, 5, 6 uncached | 6/6 exact continuations, 64 generated tokens each | First data **0.109–0.259 s** | [2026-11-26 candidate lifecycle](benchmarks/results/retained-20261126/lifecycle.json) |
-| Resident GPU append, long context | 60,024 input tokens, 60,019 cached, 5 uncached | Exact resident prefix reported | First data **0.261 s** | [2026-11-26 candidate lifecycle](benchmarks/results/retained-20261126/lifecycle.json) |
-| Resident GPU append, long context | 200,024 input tokens, 200,019 cached, 5 uncached | Exact resident prefix reported | First data **0.304 s** | [2026-11-26 candidate lifecycle](benchmarks/results/retained-20261126/lifecycle.json) |
-| Resident GPU continuation ↔ uninterrupted control, long context | 60,025 input tokens, 60,020 cached, 5 uncached | 1/1 exact continuations, 64 generated tokens each | First data **0.221 s** | [2026-09-27 cache paths](benchmarks/results/response-end-cache-20260927.json) |
-| Resident GPU continuation ↔ uninterrupted control, long context | 200,025 input tokens, 200,020 cached, 5 uncached | 1/1 exact continuations, 64 generated tokens each | First data **1.026 s** | [2026-09-27 cache paths](benchmarks/results/response-end-cache-20260927.json) |
-| GPU → RAM → GPU chat handover | 1,657, 1,675, 1,719, 3,307, 3,325, 3,369 input tokens, 5, 6 uncached | 6/6 exact continuations, 64 generated tokens each | First data **0.210–0.360 s** | [2026-11-26 candidate lifecycle](benchmarks/results/retained-20261126/lifecycle.json) |
-| Reuse after GPU-bank eviction | 1,657, 1,675, 1,719, 3,307, 3,325, 3,369 input tokens, 5, 6 uncached | 6/6 exact continuations, 64 generated tokens each | First data **0.145–0.317 s** | [2026-11-26 candidate lifecycle](benchmarks/results/retained-20261126/lifecycle.json) |
-| Disk restore after backend restart | 1,675 input tokens, 1,669 cached, 6 uncached | 1/1 exact continuations, 64 generated tokens each | First data **0.491 s** | [2026-11-26 candidate](benchmarks/results/retained-20261126/REPORT.md) |
-| Disk restore after backend restart | 3,325 input tokens, 3,320 cached, 5 uncached | 1/1 exact continuations, 64 generated tokens each | First data **0.556 s** | [2026-11-26 intermediate worker](benchmarks/results/retained-20261126/REPORT.md) |
-| Disk restore after backend restart | 60,024 input tokens, 60,018 cached, 6 uncached | 1/1 exact continuations, 64 generated tokens each | First data **1.794 s** | [2026-11-26 candidate](benchmarks/results/retained-20261126/REPORT.md) |
-| Disk restore after backend restart | 200,024 input tokens, 200,019 cached, 5 uncached | 1/1 exact continuations, 64 generated tokens each | First data **5.616 s** | [2026-11-26 candidate](benchmarks/results/retained-20261126/REPORT.md) |
-| Damaged snapshot → reject and cold rebuild | 3,325 input tokens, 0 cached, 3,325 uncached | 1/1 exact continuations, 64 generated tokens each; corrupted endpoint rejected; zero cached tokens used | First data **1.912 s** | [2026-09-27 cache paths](benchmarks/results/response-end-cache-20260927.json) |
-| Reuse after explicit stop boundary | 1,657, 1,675, 1,721, 3,307, 3,325, 3,369 input tokens, 5, 6 uncached | 6/6 exact continuations, 64 generated tokens each | First data **0.118–0.264 s** | [2026-11-26 candidate lifecycle](benchmarks/results/retained-20261126/lifecycle.json) |
-| Cached tool continuation ↔ cold full prompt (full BF16) | 1,701, 1,711, 1,745, 1,755, 3,361, 3,405 input tokens, 41 uncached | 6/6 exact continuations, 64 generated tokens each; greedy; same appended 41-token tool suffix | First data **0.189–1.240 s** | [2026-09-27 alignment](benchmarks/results/prefill-alignment-20260927.json) |
-| Cached tool continuation ↔ cold full prompt (Global-512) | 1,701, 1,711, 1,745, 1,755, 3,361, 3,405 input tokens, 41 uncached | 6/6 exact continuations, 64 generated tokens each; greedy; same appended 41-token tool suffix | First data **0.183–1.057 s** | [2026-09-27 alignment](benchmarks/results/prefill-alignment-20260927.json) |
-| Repeated sampled tool continuation | 1,711, 3,361 input tokens, 41, 42 uncached | 2/2 exact continuations, 64 generated tokens each; T=1, top-p=0.95, top-k=40, seed=0; same prefill/decode boundaries, not a cold comparison | First data **0.469–0.501 s** | [2026-09-27 cache paths](benchmarks/results/response-end-cache-20260927.json) |
-| Cancelled continuation ↔ uninterrupted control | 1,657, 1,675, 1,719, 3,307, 3,325, 3,369 input tokens, 5, 6 uncached | 6/6 exact continuations, 64 generated tokens each | First data **0.053–0.068 s** | [2026-11-26 candidate lifecycle](benchmarks/results/retained-20261126/lifecycle.json) |
-| Cancel during decode → replay | Interrupted after 1, 67, 262 received tokens | 3/3 replays equal uninterrupted control | Cancellation to scheduler release: **25.370–50.727 ms** | [2026-11-26 candidate lifecycle](benchmarks/results/retained-20261126/lifecycle.json) |
-| Cancel during cold prefill → replay | 60K input; 3,296 processed at cancellation | Replay equal | Cancellation to scheduler release: **1,236.117 ms** | [2026-11-26 candidate lifecycle](benchmarks/results/retained-20261126/lifecycle.json) |
-| Cancel queued chat → replay | Two chats; cancelled request had not generated | Replay equal | Cancellation to scheduler release: **26.151 ms** | [2026-11-26 candidate lifecycle](benchmarks/results/retained-20261126/lifecycle.json) |
-| Sampled cancellation with another chat waiting → replay | Two chats; T=1, top-p=0.95, top-k=40, seed=113 | Replay equal | Cancellation to scheduler release: **25.437 ms** | [2026-11-26 candidate lifecycle](benchmarks/results/retained-20261126/lifecycle.json) |
-| Concurrent chats and priority handovers ↔ uninterrupted controls | Equal priority, immediate priority-2 takeover/cancellation, priority-1 tool-boundary hold | 5/5 lifecycle cases pass their output/ownership checks | Isolated handover latency not measured | [2026-11-26 candidate lifecycle](benchmarks/results/retained-20261126/lifecycle.json) |
-| Near-limit endpoint ownership and cache reclamation | 313,880 input; 307,342 cached; 1,024 generated | 0 allocator preemptions; forward progress (not numerical-equivalence evidence) | First data **15.633 s** | [2026-11-26 candidate lifecycle](benchmarks/results/retained-20261126/lifecycle.json) |
-| Near-limit endpoint ownership and cache reclamation | 326,160 input; 307,342 cached; 512 generated | 0 allocator preemptions; forward progress (not numerical-equivalence evidence) | First data **45.161 s** | [2026-11-26 candidate lifecycle](benchmarks/results/retained-20261126/lifecycle.json) |
-| Compaction-generation snapshot replacement | 3 synthetic storage cycles. A 10,000-token initial prompt preceded 4,000-token prompts requesting 8 output tokens each. Published lengths 10,007 → 4,008 → 4,008 → 4,008. | 3/3 cycles retained one published generation and left the other chat unchanged. Status `PASS_FOR_DECLARED_SCOPE`. | Activation **5.271–6.489 ms**. Request to durable snapshot **2.844–2.998 s**. Synthetic publication follows generation. Full Pi compaction was not timed. | [2026-11-26 candidate snapshot replacement](benchmarks/results/retained-20261126/snapshot-replacement.json) |
-
-**Timing boundaries:** first data is request-to-first-output wall time, including admission, handover, restore and any required prefill; it is not pure disk or RAM transfer time. Restart measurements start after the backend is ready. Cancellation times measure scheduler release, not completion of the replay. No qualification-suite runtime is substituted for an operation benchmark.
-
-**Equality boundaries:** the candidate full-vector prefill checks cover 2,320 distinct forced-token positions. Matching generated tokens alone does not establish equality of every latent state or logit. Compaction creates a new history, so its storage test checks safe replacement rather than equivalence to the uncompressed conversation. These finite checks do not prove arbitrary-input correctness, exhaustive scheduling interleavings or completeness of the approximate Global-512 head.
 
 ### Cold-prefill speeds (2026-11-26 candidate)
 
@@ -564,7 +425,7 @@ Finish each row's layer, including its MLP, before moving to the next row. Each 
 
 ## Global-512 target-head
 
-Global-512 is the serving default. The 2026-11-26 isolated candidate comparison used identical hidden inputs for every head method, collected from two natural completions starting with the retained 60K Pi prefix for coding (60,208 input, 7,276 output) and reasoning (67,631 input, 6,029 output). Temperature was 1, top-p 0.95 and top-k 40.
+Global-512 is the serving default. The 2026-11-26 isolated candidate comparison used identical hidden inputs for every head method, collected from two natural completions starting with the retained 60K prefix for coding (60,208 input, 7,276 output) and reasoning (67,631 input, 6,029 output). Temperature was 1, top-p 0.95 and top-k 40.
 
 | Target path | Median M8 head time | Same top-1 token | Complete reference top-20 retained | Complete reference top-40 retained |
 |---|---:|---:|---:|---:|
@@ -584,23 +445,7 @@ The 2026-10-09 Global-512 control took 1.168 ms. The two dates use different inp
 
 ## Benchmarks
 
-The 2026-11-26 isolated candidate uses Global-512 and FP8 DFlash2 with proposal temperature 0.55. The same 60K prefix and task sequence were used for the October control. Later prompts incorporate each run's earlier output. [October release control](benchmarks/results/pi-coding-json-compaction.json) · [November comparison](benchmarks/results/retained-20261126/REPORT.md#coding-and-chained-requests). Five requests are chained in one context: code, prose about code measurement, JSON, thinking/prose and checkpoint generation. Code and JSON disable thinking; both prose requests enable it. All requests stop naturally. Generation uses temperature 1, top-p 0.95, top-k 40 and seed 0; compaction uses temperature 0.3. The checkpoint request forces a snapshot-tail flush. Public results contain aggregate counters and source identities. The shared suite retains sealed continuation tokens privately for resumability. Runner: [benchmark_pi_coding_contexts.py --suite](experiments/radiance-public/benchmark_pi_coding_contexts.py).
-
-| Stage | Thinking | Prompt tokens | Generated tokens | Classified output | First data | Mean round | Post-first | Peak 3s | Acceptance |
-| --- | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: |
-| Coding task | off | 60,208 | 7,402 | 6,859 code; 542 prose; 0 separately observed reasoning | 0.79 s | 40.54 ms | 109.09 tok/s | 154.85 tok/s | 48.88% |
-| Prose about code measurement | on | 67,751 | 2,194 | 2,193 prose; 0 separately observed reasoning | 0.55 s | 40.95 ms | 79.76 tok/s | 140.84 tok/s | 32.36% |
-| JSON task | off | 70,064 | 2,305 | 2,304 JSON; invalid JSON | 0.25 s | 41.57 ms | 97.69 tok/s | 116.69 tok/s | 43.69% |
-| Thinking/prose task | on | 72,516 | 4,648 | 4,647 prose; 0 separately observed reasoning | 0.79 s | 41.27 ms | 64.41 tok/s | 87.81 tok/s | 23.67% |
-| Compaction checkpoint | off | 77,350 | 4,049 | 4,049 checkpoint tokens; completion marker valid; required headings valid | 0.31 s | 41.70 ms | 69.03 tok/s | 83.62 tok/s | 26.83% |
-
-Cached/total prompt tokens: Coding task: 59,328/60,208, Prose about code measurement: 67,610/67,751, JSON task: 69,945/70,064, Thinking/prose task: 72,369/72,516, Compaction checkpoint: 77,163/77,350.
-
-The phase counters retokenize classified text, so their totals can differ from the backend's emitted-token count. `phase_token_counts_cover_output=false` for Coding task, Prose about code measurement, JSON task, Thinking/prose task, Compaction checkpoint. No separate reasoning channel was exposed for Prose about code measurement, Thinking/prose task; those streams are reported as prose, not relabelled as reasoning. The compaction row measures checkpoint generation with a requested cache flush, not a full Pi transcript commit or old-snapshot retirement. The checkpoint format passed its heading and completion checks. `peak_3s_tokens_per_second` is the maximum completed three-second sliding-window rate after first data, never a single-frame burst.
-
-2026-11-26 rerun status: `complete_with_validation_failure`. [Numeric results and tested identity](benchmarks/results/retained-20261126/results.json).
-
-This is the same natural-stop coding task run independently at empty, 60K and 200K input context. Thinking is disabled, EOS remains enabled, and each arm uses temperature 1, top-p 0.95 and top-k 40. The non-empty arms use operator-supplied token-prefix fixtures; only their hashes are published. The three-second peak is the maximum completed sliding-window rate, not a single-frame burst. Runner: [benchmark_pi_coding_contexts.py](experiments/radiance-public/benchmark_pi_coding_contexts.py).
+This is the same natural-stop coding task run independently at empty, 60K and 200K input context. Thinking is disabled, EOS remains enabled, and each arm uses temperature 1, top-p 0.95 and top-k 40. The non-empty arms use operator-supplied token-prefix fixtures. Only their hashes are published. The three-second peak is the maximum completed sliding-window rate.
 
 These are 2026-11-26 isolated candidate measurements. All three arms generated the same token sequences from warm and cold starts within this build. The earlier November candidate used the same prompts and sampling settings. October used a different drafter proposal policy. [Paired throughput comparison](benchmarks/results/retained-20261126/REPORT.md#coding-and-chained-requests).
 
@@ -610,9 +455,9 @@ These are 2026-11-26 isolated candidate measurements. All three arms generated t
 | 60K | 60,208 | 7,402 | 40.54 ms | 109.09 tok/s | 154.85 tok/s | 48.88% | 1,675 total; 1674/1674 speculative; 1,674 timed; captured | pass |
 | 200K | 200,208 | 5,074 | 49.99 ms | 102.84 tok/s | 131.47 tok/s | 59.08% | 989 total; 988/988 speculative; 988 timed; captured | pass |
 
-Report status: `complete_with_validation_failure`. [Numeric results and every round](benchmarks/results/retained-20261126/round-records.json). The round records appear under `contexts.<context>.round_capture.records`. The target is 5,000 output tokens, with shorter natural completions reported explicitly.
+The suite reported `complete_with_validation_failure`. A separate JSON format check failed in the wider suite. [Numeric results and every round](benchmarks/results/retained-20261126/round-records.json). The round records appear under `contexts.<context>.round_capture.records`. The target is 5,000 output tokens, with shorter natural completions reported explicitly.
 
-These results use [the shared benchmark suite](docs/BENCHMARK_SUITE.md): `benchmark_pi_coding_contexts.py --suite` reuses each context's predetermined unprofiled control for its coding row and complete histogram, and continues the same 60K output through prose, JSON, thinking and compaction. It keeps both controls around each stage trace for the residual calculation. The 60K coding row above and the chained coding row are the same measured request.
+The [benchmark suite](docs/BENCHMARK_SUITE.md) uses the same unprofiled run for throughput and the latency histogram. Two controls bracket each stage trace to estimate runtime overhead.
 
 ### Complete per-round capture
 
@@ -624,7 +469,7 @@ The context benchmark now retains every content-free scheduler event for each ar
 | 60K | 1,675 | 1674 | 1674 | 1,674 | 1 | none | captured |
 | 200K | 989 | 988 | 988 | 988 | 1 | none | captured |
 
-The 2026-11-26 public round records cover all expected speculative rounds. The separate diagnostic recorder reported event loss for 60K, 200K, chained coding, prose about code, JSON, thinking/prose, checkpoint generation. Archive rotation did not settle for 200K, prose about code, JSON. [Timing and diagnostic coverage](benchmarks/results/retained-20261126/REPORT.md#round-latency).
+The 2026-11-26 public round records cover all expected speculative rounds. The separate diagnostic recorder reported event loss for 60K, 200K. Archive rotation did not settle for 200K. [Timing and diagnostic coverage](benchmarks/results/retained-20261126/REPORT.md#round-latency).
 
 
 
@@ -683,151 +528,12 @@ Half-millisecond display bins resolve the current dense clusters at 35–42 and 
 | **Mean / median** | **36.66 / 36.73 ms** | **40.54 / 40.51 ms** | **49.99 / 49.99 ms** |
 
 
-### Known remaining symptoms and likely causes
+### Measurement limits
 
 **November round latency.** The candidate recorded 0/3,863 timed rounds at least 90 ms. The October profiler investigation recorded separate 591.203 ms and 751.876 ms pauses. Their cause remains unattributed because the original diagnostic feeds were incomplete. [November per-round records](benchmarks/results/retained-20261126/round-records.json) · [October matched controls](benchmarks/results/stage26-control-20261009.json).
-
-**Reasoning throughput could not be isolated.** The prose and thinking-enabled requests exposed no separate reasoning channel. The JSON request reached a natural stop and failed the format check. [Workload evidence](benchmarks/results/retained-20261126/results.json).
 
 **Global-512 remains approximate.** The November candidate matched reference top-1 in 12,141/12,141 rows and retained all reference top-20 candidates in 12,137. Retained-score differences are reported above. [Head evidence](benchmarks/results/retained-20261126/REPORT.md#head-latency-and-numerical-results).
 
 [November aggregate results](benchmarks/results/retained-20261126/results.json) · [October release baseline](benchmarks/results/coherence-current.json) · [Historical technical report](reports/d7-rdna4-2026-09-17/REPORT.md).
 
 <!-- /COHERENCE_CURRENT_RESULTS -->
-
-## Quick start
-
-The Pi launcher expects an R9700 host with the authenticated **327,952-token**
-release installed. The host uses rootless Podman, ROCm device access, at least
-18 GiB free in `/dev/shm`, and disk space for compiler caches and snapshots.
-Obtain the **Qwen3.8-27B-Uncensored-MXFP4-awq** target and matching
-**Qwen3.8-27B-DFlash2-FP8** drafter separately.
-[Deployment profile and build details](docs/BUILDING.md#327952-token-authenticated-pi-lane)
-
-Install uv, Node.js/npm, Git and jq on the client, and configure SSH access to
-the GPU host. Run the launcher from your workspace. It authenticates the
-backend and starts it if needed.
-
-```sh
-/path/to/pi-client/launchers/radiance/scripts/pi-remote-qwen-radiance --remote user@gpu-host
-```
-
-Resume the latest conversation in that workspace with `--session last`.
-Use `--no-backend-start` to open Pi while the launcher checks for a running
-backend in the background.
-
-```sh
-/path/to/pi-client/launchers/radiance/scripts/pi-remote-qwen-radiance --remote user@gpu-host --no-backend-start --session last
-```
-
-## Pi
-
-Pi setup requires the separate [client checkout](docs/DEVELOPMENT.md#installed-pi-clients).
-The launcher verifies patched Pi 0.84.2, reserves a forwarding port and loads
-the shared operating prompt and extensions. Sessions live in the workspace's
-`.pi/sessions`. Workspace context-file discovery is disabled.
-
-Use `/compact` to generate and validate a checkpoint, `/priority` to control
-GPU handovers, and `/backend status` to inspect the connection and backend.
-The authenticated launcher's `--no-backend-start` mode opens saved sessions even
-while the backend is offline. [Pi setup and recovery](docs/PI.md)
-
-## Cache inspection
-
-Run [`aimgr llm cache`](docs/radiance-cache-cli.md) on the desktop to inspect both
-Qwen4 and Qwen3.8. The dashboard uses the shared aimgr tunnel and reads the
-deployed snapshot stores over SSH. Both models can stay unloaded.
-
-```sh
-aimgr llm cache
-aimgr llm cache --model qwen4 list
-aimgr llm cache show CHAT
-aimgr llm cache audit
-aimgr llm cache --once --json
-```
-
-For the detailed Qwen3.8 dashboard and audit, use the vLLM subcommand.
-The original `qwen-radiance-cache` command remains available to Pi and scripts.
-
-```sh
-aimgr llm cache vllm --host gpu-host
-aimgr llm cache vllm --host gpu-host show CHAT
-aimgr llm cache vllm --host gpu-host audit
-```
-
-The inventory distinguishes disk usage, cumulative disk traffic, published token
-coverage, handover RAM and buffered tail RAM. It flags incomplete/duplicate
-snapshots and failed cleanup. Reopening the live dashboard reuses the last private
-disk inventory immediately, with its age shown; live counters remain current and
-older inventories refresh in the background. Local chat names and context counts
-appear independently of the full disk scan. Dirty tails normally flush after about 8,192 new
-tokens, and on explicit flush, eviction, successful compaction and clean shutdown.
-Allow the server's clean shutdown timeout to finish. A crash may require prefilling
-the unflushed tail.
-
-## Verification and development
-
-```sh
-uv sync --frozen --extra cpu-tests
-uv run --frozen --extra cpu-tests pytest -q
-uv run --frozen coherence-conformance --help
-python3 tools/check_publication.py
-```
-
-CPU tests use CPU-only Torch. The full suite also uses the selected Pi client checkout.
-Native qualification requires an explicit isolated
-GPU run with the lease. Original Pi fixtures stay private; use the synthetic tests
-or your own owner-only fixture. See [coverage and reference scope](docs/VERIFICATION.md).
-
-The shared benchmark suite reuses one coding control per prefix for natural
-throughput and the complete per-round histogram. The 60K control also supplies
-the starting turn of the chained workload. Matched controls around the GPU
-trace supply the estimated runtime remainder. The numerical qualification
-records its own fixture and worker identities.
-[Shared suite](docs/BENCHMARK_SUITE.md) ·
-[November evidence](benchmarks/results/retained-20261126/REPORT.md) ·
-[October baseline](benchmarks/results/coherence-current.json).
-
-## Repository map
-
-```text
-tools/                         Runtime packaging, launch tooling and audits
-releases/                      Versioned archive/image identities and inventories
-src/qwen_r9700_lab/             Conformance, references, logical state and diagnostics
-llm/qwen3.8/ and llm/qwen4/     Serving releases, runtime adapters and qualified kernels
-llm/shared/                     Snapshot operations, release checks and round analysis
-images/{clip,face,ocr}/         Image embeddings, face analysis and OCR
-text/                          Text embeddings
-runtime/python-workers/        Common HTTP server source and worker manifest
-experiments/radiance-public/    Build, benchmark, probe and replay drivers
-  upstream-correctness/        Attributed upstream backports and component licenses
-  rocr-poll-backoff/            CPU idle-wait repair and build recipe
-integrations/pi/               Shared Pi client manifest, prompts and extensions
-scripts/                       Pi installer/patchers and shared cache/telemetry helpers
-configs/profiles/              Finite-precision numerical contracts
-tests/                         Synthetic regressions and negative controls
-reports/                       Public numerical report and aggregate evidence
-docs/                          Setup, architecture, verification and performance records
-benchmarks/                    Published Coherence results and verification fixtures
-verification/                  Behavior and evidence coverage inventory
-radiance_drafthead.py          Drafter head source used in the combined candidate build
-radiance_verifyhead.py         Target head source used in CPU verification
-radiance_mxfp4*                 MXFP4 control source for kernel builds and experiments
-```
-
-The `qwen_r9700_lab` namespace and wire-format names preserve evidence and snapshot
-compatibility. The authenticated launcher checks the serving image, context window
-and snapshot compatibility against the pinned release. Research drivers run
-separately from serving and require explicit inputs.
-
-The inherited Docker builds, Compose examples and TP2 benchmarks are available
-in the [archived Radiance source tree at `3cbf9c1`](https://github.com/Terrydaktal/vllm-coherence/tree/3cbf9c17e8cef4736563c8ddab514b6874fd96ad).
-The [benchmark index](benchmarks/README.md) links to earlier run evidence and
-the current suite.
-
-## Contributing
-
-Submit a minimized failure or measured optimization with state/output comparisons,
-negative controls and precise hardware/profile scope. Read
-[CONTRIBUTING.md](CONTRIBUTING.md). Existing upstream PRs remain independent and are
-linked from [ATTRIBUTION.md](ATTRIBUTION.md). See [LICENSE](LICENSE) for component terms.

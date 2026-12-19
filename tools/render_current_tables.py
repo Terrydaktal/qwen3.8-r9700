@@ -61,7 +61,7 @@ def render_head_candidate_benchmark(candidate=None):
         "## Global-512 target-head", "",
         "Global-512 is the serving default. " + capture_label
         + " used identical hidden inputs for every head method, collected from two natural completions "
-        + f"starting with the retained 60K Pi prefix for {workloads}. Temperature was {sampling['temperature']:g}, "
+        + f"starting with the retained 60K prefix for {workloads}. Temperature was {sampling['temperature']:g}, "
         + f"top-p {sampling['top_p']:g} and top-k {sampling['top_k']}.", "",
         "| Target path | Median M8 head time | Same top-1 token | Complete reference top-20 retained | Complete reference top-40 retained |",
         "|---|---:|---:|---:|---:|",
@@ -363,7 +363,7 @@ def current_stage_profile(data, candidate=None):
             f"Measured on {grouped['measurement_date']} using {worker}"
             + (" with the pinned-RAM huge-page promotion repair" if raw["binding"].get("host_runtime") else "")
             + ". Sampling uses temperature 1.0, top-p 0.95 and top-k 40. Context labels are starting prefixes "
-            "0K, the private 60K Pi fixture, and the public synthetic 200K fixture. Each context ran "
+            "0K, the private 60K fixture, and the public synthetic 200K fixture. Each context ran "
             "a natural warmup followed by clean control, trace, and clean control; each arm generated "
             + outputs + " tokens respectively. Generated-token hashes and accepted-token schedules matched. "
             "The stage means retain " + counts + " complete M8 cycles (0K / 60K / 200K), and controls "
@@ -1137,9 +1137,9 @@ def render_chained_workload_results(report=None, candidate=None):
     return lines
 
 
-def render_coding_json_compaction_benchmark(candidate=None):
+def render_decode_benchmarks(candidate=None):
     return [
-        *render_chained_workload_results(candidate=candidate),
+        *(["## Benchmarks", ""] if candidate is not None else render_chained_workload_results()),
         *render_coding_context_benchmark(candidate),
         "",
         *render_round_capture_summary(candidate),
@@ -1158,17 +1158,12 @@ def render_known_remaining_symptoms(candidate=None):
         stalls = sum(row["rounds_at_least_90_ms"] for row in histograms)
         head = candidate["head"]["november_final"]["global512"]
         return [
-            "### Known remaining symptoms and likely causes", "",
+            "### Measurement limits", "",
             (
                 f"**November round latency.** The candidate recorded {stalls:,}/{rounds:,} timed rounds at least 90 ms. "
                 "The October profiler investigation recorded separate 591.203 ms and 751.876 ms pauses. Their cause "
                 "remains unattributed because the original diagnostic feeds were incomplete. "
                 f"[November per-round records]({NOVEMBER_ROUNDS}) · [October matched controls]({current['matched_stage_control']})."
-            ), "",
-            (
-                "**Reasoning throughput could not be isolated.** The prose and thinking-enabled requests "
-                "exposed no separate reasoning channel. The JSON request reached a natural stop and failed "
-                f"the format check. [Workload evidence]({NOVEMBER_RESULTS})."
             ), "",
             (
                 "**Global-512 remains approximate.** The November candidate matched reference top-1 in "
@@ -1456,6 +1451,9 @@ def render_coding_context_benchmark(candidate=None):
             )
         )
     report_state = report.get("status") if report else "not_run"
+    validation_note = ""
+    if candidate is not None and candidate["continuation_chain"]["json"]["november_final"]["json_valid"] is False:
+        validation_note = "A separate JSON format check failed in the wider suite. "
     sampling = report.get("sampling", {})
     scope = ""
     if candidate is not None:
@@ -1484,10 +1482,8 @@ def render_coding_context_benchmark(candidate=None):
             "200K input context. Thinking is disabled, EOS remains enabled, and each arm uses "
             f"temperature {sampling.get('temperature', 1):g}, top-p {sampling.get('top_p', 0.95):g} "
             f"and top-k {sampling.get('top_k', 20)}. The non-empty arms use operator-supplied "
-            "token-prefix fixtures; only their hashes are published. The three-second peak is "
-            "the maximum completed sliding-window rate, not a single-frame burst. Runner: "
-            "[benchmark_pi_coding_contexts.py](experiments/radiance-public/"
-            "benchmark_pi_coding_contexts.py)."
+            "token-prefix fixtures. Only their hashes are published. The three-second peak is "
+            "the maximum completed sliding-window rate."
         ),
         "",
         *([scope, ""] if scope else []),
@@ -1496,13 +1492,18 @@ def render_coding_context_benchmark(candidate=None):
         *rows,
         "",
         (
-            f"Report status: `{report_state}`. [Numeric results and every round]({source}). "
+            f"The suite reported `{report_state}`. {validation_note}"
+            f"[Numeric results and every round]({source}). "
             "The round records appear under `contexts.<context>.round_capture.records`. "
             f"The target is {report.get('coding_min_tokens', 5000):,} output tokens, with shorter natural completions reported explicitly."
         ),
         "",
         *( [provenance_line, ""] if provenance_line else [] ),
         (
+            "The [benchmark suite](docs/BENCHMARK_SUITE.md) uses the same unprofiled run for "
+            "throughput and the latency histogram. Two controls bracket each stage trace "
+            "to estimate runtime overhead."
+            if candidate is not None else
             ("These results use " if report.get("suite_capture_id") else "The next refresh can use ")
             + "[the shared benchmark suite](docs/BENCHMARK_SUITE.md): "
             "`benchmark_pi_coding_contexts.py --suite` reuses each context's predetermined "
@@ -1549,14 +1550,10 @@ def render_round_capture_summary(candidate=None):
     diagnostic_status = []
     if candidate is not None:
         coverage = candidate["diagnostic_coverage"]
-        diagnostic_labels = {
-            "0K": "0K", "60K": "60K", "200K": "200K", "coding": "chained coding", "prose_code": "prose about code",
-            "json": "JSON", "thinking": "thinking/prose", "compaction": "checkpoint generation",
-        }
-        coverage_rows = coverage["coding"] | coverage["continuation_chain"]
-        losses = ", ".join(diagnostic_labels[key] for key, issues in coverage_rows.items()
+        coverage_rows = coverage["coding"]
+        losses = ", ".join(key for key, issues in coverage_rows.items()
                            if "recorder_reports_loss" in issues)
-        rotation = ", ".join(diagnostic_labels[key] for key, issues in coverage_rows.items()
+        rotation = ", ".join(key for key, issues in coverage_rows.items()
                              if "rotation_did_not_settle" in issues)
         diagnostic_status = [
             f"The {candidate['measurement_date']} public round records cover all expected speculative rounds. "
@@ -1905,7 +1902,7 @@ def current_fine_detail(data, candidate=None):
             "date": capture["measurement_date"]}
 
 
-def render_cache_state_equivalence(data, candidate=None):
+def render_cache_state_equivalence(data, candidate=None, *, prefill_only=False):
     """Keep cache-path equality and latency attached to their original captures."""
     alignment_path = data["prefill_alignment_evidence"]
     alignment = json.loads((ROOT / alignment_path).read_text())
@@ -2004,6 +2001,15 @@ def render_cache_state_equivalence(data, candidate=None):
                 f"rows {vectors['full_logits_exact']:,}/{count:,}; identical top-1 {vectors['top1_ordered']:,}/{count:,}",
                 prefill_times[context], candidate_link,
             )
+        if prefill_only:
+            return [
+                "### Prefill and speculative decode equivalence", "",
+                "The replay compares hidden states and full BF16 logits at identical token "
+                "positions. Separate uninstrumented runs measure prefill speed below.", "",
+                "| Execution paths | Input | Exact comparisons | Timing | Evidence |",
+                "| --- | --- | --- | --- | --- |",
+                *rows,
+            ]
         coding = [candidate["coding"][context] for context in ("0K", "60K", "200K")]
         add(
             "Warm coding ↔ cold coding",
@@ -2476,7 +2482,7 @@ def render_benchmark_summary(candidate):
         (
             f"The slowest of {rounds:,} timed coding rounds took {maximum_ms:.3f} ms. "
             f"Separate cold-prefill runs averaged {prefill_60k:.2f} s at 60K and {prefill_200k:.2f} s at 200K. "
-            f"[Full benchmark tables](#benchmarks) · [Cold-prefill and cache results]({NOVEMBER_REPORT})"
+            f"[Full benchmark tables](#benchmarks) · [Cold-prefill measurements]({NOVEMBER_REPORT})"
         ),
         SUMMARY_END,
     ]
@@ -2612,7 +2618,7 @@ def render(data, candidate=None):
             "breakdown of the production kernel's time."
         ),
         "",
-        *render_cache_state_equivalence(data, candidate),
+        *render_cache_state_equivalence(data, candidate, prefill_only=candidate is not None),
         "",
         *render_prefill_speed(data, candidate),
         (
@@ -2665,7 +2671,7 @@ def render(data, candidate=None):
         "",
         *render_head_candidate_benchmark(candidate),
         "",
-        *render_coding_json_compaction_benchmark(candidate),
+        *render_decode_benchmarks(candidate),
         "",
         (
             f"[November aggregate results]({NOVEMBER_RESULTS}) · "
